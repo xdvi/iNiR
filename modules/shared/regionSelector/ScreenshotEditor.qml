@@ -1320,26 +1320,12 @@ PanelWindow {
         sourceComponent: Component {
             Item {
                 id: toolbarShell
-                readonly property bool useWaffle: Config.options?.panelFamily === "waffle"
                 implicitWidth: editorToolbar.implicitWidth
                 implicitHeight: 64
-
-                // Waffle (Windows 11) container styling — flat Fluent pane behind the
-                // same tools. Icons stay MaterialSymbol since the Fluent set lacks them.
-                Rectangle {
-                    anchors.fill: parent
-                    visible: toolbarShell.useWaffle
-                    radius: Looks.radius.large
-                    color: Looks.colors.bgPanelFooterBase
-                    border.width: 1
-                    border.color: Looks.colors.bg2Border
-                    WRectangularShadow { target: parent }
-                }
 
                 Toolbar {
                     id: editorToolbar
                     anchors.fill: parent
-                    transparent: toolbarShell.useWaffle
                     padding: 10
                     radius: Appearance.rounding.full
                     spacing: 6
