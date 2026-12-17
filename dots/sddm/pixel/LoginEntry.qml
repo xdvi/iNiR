@@ -23,6 +23,8 @@ Item {
     readonly property int count: password.text.length
     signal submitted()
     signal edited()
+    // Escape on an empty field: a style with a curtain goes back to it.
+    signal dismissed()
 
     readonly property var expressive: [0.16, 1, 0.3, 1, 1, 1]
     clip: true
@@ -38,12 +40,15 @@ Item {
         cursorVisible: false
         cursorDelegate: Item {}
         font.pixelSize: entry.fontSize
-        focus: true
+        focus: config.rehearsal !== true
         enabled: !entry.busy
         onAccepted: entry.submitted()
         onTextChanged: entry.edited()
-        Keys.onEscapePressed: text = ""
-        Component.onCompleted: forceActiveFocus()
+        Keys.onEscapePressed: {
+            if (text.length === 0) entry.dismissed()
+            text = ""
+        }
+        Component.onCompleted: if (config.rehearsal !== true) forceActiveFocus()
     }
 
     readonly property real caretGap: Math.round(entry.markGap)

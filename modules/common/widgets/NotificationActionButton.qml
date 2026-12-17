@@ -10,13 +10,7 @@ RippleButton {
     id: button
     property string buttonText: ""
     property var urgency: NotificationUrgency.Normal
-    readonly property bool critical: {
-        const value = button.urgency
-        if (value === undefined || value === null)
-            return false
-        return value === NotificationUrgency.Critical
-            || String(value).toLowerCase() === "critical"
-    }
+    readonly property bool critical: button.urgency === NotificationUrgency.Critical
 
     implicitHeight: Appearance.regaliaEverywhere ? Appearance.regalia.controlHeight : 34
     leftPadding: 15
@@ -75,7 +69,7 @@ RippleButton {
             : Appearance.regaliaEverywhere
             ? (button.critical ? Appearance.regalia.signalPlateInk : Appearance.regalia.onColor)
             : Appearance.zzzEverywhere
-            ? (button.critical ? Appearance.zzz.onSecondary : Appearance.zzz.ink)
+            ? (button.critical ? Appearance.zzz.inkOnSecondary : Appearance.zzz.ink)
             : button.critical
                 ? Appearance.colors.colOnSecondaryContainer : Appearance.colors.colOnLayer3
 

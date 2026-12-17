@@ -33,12 +33,12 @@ case "$OS_GROUP_ID" in
     
   void)
     printf "${STY_GREEN}Using Void Linux installer${STY_RST}\n"
-    if ! bash ./scripts/check-void-release-profile.sh; then
+    if ! inir_native_cli void-release-profile; then
       printf "${STY_RED}Void release-profile preflight failed.${STY_RST}\n" >&2
       printf "${STY_YELLOW}The supported target is Void Linux x86_64 glibc. Set INIR_SKIP_VOID_PROFILE_PREFLIGHT=1 only for unsupported development experiments.${STY_RST}\n" >&2
       return 1
     fi
-    if ! bash ./scripts/check-void-graphics.sh; then
+    if ! inir_native_cli void-graphics; then
       printf "${STY_RED}Void graphics preflight failed.${STY_RST}\n" >&2
       printf "${STY_YELLOW}Fix the base Void graphics stack before installing iNiR, or set INIR_SKIP_GRAPHICS_PREFLIGHT=1 to bypass this check deliberately.${STY_RST}\n" >&2
       return 1
@@ -46,6 +46,11 @@ case "$OS_GROUP_ID" in
     source ./sdata/dist-void/install-deps.sh
     ;;
     
+  aerynos)
+    printf "${STY_GREEN}Using AerynOS installer${STY_RST}\n"
+    source ./sdata/dist-aerynos/install-deps.sh
+    ;;
+
   gentoo)
     printf "${STY_YELLOW}Gentoo support requires manual configuration${STY_RST}\n"
     printf "${STY_YELLOW}Using generic installer with guidance${STY_RST}\n"
@@ -56,7 +61,7 @@ case "$OS_GROUP_ID" in
     printf "${STY_YELLOW}NixOS requires declarative configuration${STY_RST}\n"
     echo ""
     echo "For NixOS, add iNiR to your configuration.nix or home-manager."
-    echo "See: https://github.com/snowarch/inir/wiki/NixOS"
+    echo "See: https://inir.space/docs/nixos/"
     echo ""
     echo "Basic steps:"
     echo "  1. Add quickshell and niri to your system packages"
@@ -64,11 +69,9 @@ case "$OS_GROUP_ID" in
     echo "  3. Run: ./setup install --skip-deps"
     echo ""
     
-    if $ask; then
-      read -p "Continue with --skip-deps? [y/N]: " choice
-      if [[ ! "$choice" =~ ^[yY]$ ]]; then
-        exit 0
-      fi
+    # going on only installs iNiR's files, which is what -y does too
+    if ! tui_confirm "Continue with --skip-deps?" "yes"; then
+      exit 0
     fi
     
     # Skip to file installation

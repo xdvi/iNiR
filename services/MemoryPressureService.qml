@@ -5,6 +5,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.modules.common
+import qs.modules.common.functions
 import qs.services
 
 // Memory pressure monitoring for JSGCHeap accumulation (#164).
@@ -35,7 +36,7 @@ Singleton {
     function restart(): void {
         _log("user requested restart")
         Quickshell.execDetached([
-            "/usr/bin/notify-send",
+            "notify-send",
             "iNiR",
             Translation.tr("Restarting shell..."),
             "-a", "Shell",
@@ -43,7 +44,7 @@ Singleton {
         ])
         // Small delay so notification shows
         Qt.callLater(() => {
-            Quickshell.execDetached([Quickshell.shellPath("scripts/inir"), "service", "restart"])
+            ShellExec.inir(["service", "restart"])
         })
     }
 
@@ -66,6 +67,10 @@ Singleton {
             threshold: root.deletedMappingsThreshold,
             notificationShown: root.notificationShown,
             userDismissed: root.userDismissed,
+            residentMb: root.residentMb(),
+            availableMb: root.availableMb,
+            floorMb: root.floorMb,
+            over: root.over,
             enabled: root.enabled,
             notifyEnabled: root.notifyEnabled
         })
@@ -79,7 +84,9 @@ Singleton {
 
     function _checkMemoryPressure(): void {
         if (!root.enabled) return
-        _mapsReader.running = true
+        // With preload off, text() starts the read; onLoaded counts.
+        _maps.reload()
+        _maps.text()
     }
 
     function _notifyUser(): void {
@@ -90,7 +97,7 @@ Singleton {
         const mbEstimate = Math.round(root.currentDeletedMappings * 0.5)  // ~0.5 MB per mapping
 
         Quickshell.execDetached([
-            "/usr/bin/notify-send",
+            "notify-send",
             "iNiR",
             Translation.tr("Memory usage is high (~%1 MB accumulated). A restart would free it. Run: inir memory restart").arg(mbEstimate),
             "-u", "critical",
@@ -109,27 +116,15 @@ Singleton {
     }
 
     // ── Maps reader ───────────────────────────────────────────────────────
-    Process {
-        id: _mapsReader
-        // /proc/$PPID, not /proc/self: this runs in an sh child of the shell, so
-        // /proc/self is that sh process (zero JSGCHeap mappings) and the counter
-        // always read 0 — the threshold could never trip. $PPID is the shell.
-        command: ["sh", "-c", "grep -c 'JSGCHeap.*deleted' /proc/$PPID/maps 2>/dev/null || echo 0; grep -c JSGCHeap /proc/$PPID/maps 2>/dev/null || echo 0"]
-        stdout: SplitParser {
-            property int lineNum: 0
-            onRead: line => {
-                const val = parseInt(line.trim()) || 0
-                if (lineNum === 0) {
-                    root.currentDeletedMappings = val
-                } else {
-                    root.currentTotalMappings = val
-                }
-                lineNum++
-            }
-        }
-        onExited: (code, status) => {
-            _mapsReader.stdout.lineNum = 0
-            
+    // The shell's own maps, read in process: a grep in an sh child ran a shell every check.
+    FileView {
+        id: _maps
+        path: "/proc/self/maps"
+        preload: false
+        onLoaded: {
+            const lines = _maps.text().split("\n").filter(l => l.includes("JSGCHeap"))
+            root.currentTotalMappings = lines.length
+            root.currentDeletedMappings = lines.filter(l => l.includes("deleted")).length
             if (root.currentDeletedMappings >= root.deletedMappingsThreshold) {
                 _log("threshold exceeded:", root.currentDeletedMappings, ">=", root.deletedMappingsThreshold)
                 root._notifyUser()
@@ -137,13 +132,61 @@ Singleton {
         }
     }
 
+    // ── Pressure ──────────────────────────────────────────────────────────
+    // What the system has left, read every 15 s. Short of it, what is kept built after its close (Settings, the
+    // gallery, Spotlight, Orbit: KeepWarm and the families' panel keeps) lets go at once. The pressure is the system's,
+    // never the shell's own size: a fixed budget on the shell (480 MB until 11-28) sat under what a desktop with
+    // widgets uses, so Settings was dropped at every close and rebuilt, slowly, at every open.
+    property int availableMb: -1
+    property int totalMb: 0
+    readonly property int floorMb: Math.max(768, Math.round(root.totalMb * 0.1))
+    readonly property bool over: root.availableMb >= 0 && root.availableMb < root.floorMb
+    // A /proc field given in kB ("KEY:  N kB"), in MB.
+    function mb(text: string, key: string): int {
+        return Math.round(Number(text.match(new RegExp(key + ":\\s*(\\d+)"))?.[1] ?? 0) / 1024)
+    }
+    // The shell's own size feeds only `inir memory stats`: read when asked, never polled.
+    function residentMb(): int {
+        status.reload()
+        return root.mb(status.text(), "VmRSS")
+    }
+    FileView {
+        id: status
+        path: "/proc/self/status"
+        preload: false
+        blockAllReads: true
+    }
+    FileView {
+        id: meminfo
+        path: "/proc/meminfo"
+        onLoaded: {
+            const text = meminfo.text()
+            root.totalMb = root.mb(text, "MemTotal")
+            root.availableMb = root.mb(text, "MemAvailable")
+        }
+    }
+    Timer {
+        interval: 15000
+        running: true
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: meminfo.reload()
+    }
+
     // ── IPC ───────────────────────────────────────────────────────────────
+    /// Memory pressure monitoring for JSGCHeap accumulation (Qt V4 memfd leak). Notifies user when memory is high,
+    /// lets them decide when to restart.
     IpcHandler {
         target: "memory"
+        /// Force JavaScript garbage collection
         function collect(): string { root.forceGc(); return "gc() called" }
+        /// Return JSON with deleted mappings count, threshold, and state
         function stats(): string { return root.getStats() }
+        /// Restart the shell to free accumulated memory
         function restart(): string { root.restart(); return "restarting..." }
+        /// Dismiss the memory warning notification
         function dismiss(): string { root.dismiss(); return "dismissed" }
+        /// Reset notification state (re-enables warnings)
         function reset(): string { root.reset(); return "reset" }
     }
 

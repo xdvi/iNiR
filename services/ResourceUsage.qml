@@ -14,7 +14,14 @@ Singleton {
 
     property bool _runningRequested: false
     property bool _initRequested: false
-    property int _persistentConsumers: 0
+    // Who holds the poll, not how many: across a reload the old widget's release reached the new instance and
+    // dropped the new widget's hold to zero, so every reading froze until something asked again.
+    property var _holders: []
+    property int _anonymousHolders: 0
+    function _held(): bool {
+        root._holders = root._holders.filter(holder => holder !== null && holder !== undefined);
+        return root._holders.length > 0 || root._anonymousHolders > 0;
+    }
 
     // Auto-stop polling when nothing requested it recently.
     // This prevents the service from running forever after briefly opening a panel.
@@ -80,8 +87,8 @@ Singleton {
 
     Process {
         id: detectGpuUsageSource
-        // Select the backend only for the device chosen by detect_sensors.py.
-        command: ["/usr/bin/bash", "-c", `
+        // Select the backend only for the device chosen by inir-accel detect-sensors.
+        command: ["bash", "-c", `
             if [ "$1" = "0x10de" ] && command -v nvidia-smi >/dev/null 2>&1; then
                 echo "nvidia-smi:$(command -v nvidia-smi)"
             elif [ -f "$2/gpu_busy_percent" ]; then
@@ -210,9 +217,14 @@ Singleton {
             detectTempSensors.running = true;
             findCpuMaxFreqProc.running = true;
         }
-        if (root._persistentConsumers === 0)
+        if (!root._held())
             autoStopTimer.restart();
-        pollTimer.restart();
+        // Another consumer extends demand, not the sampling deadline.
+        // Reopening panels repeatedly must not postpone every poll.
+        if (!pollTimer.running)
+            pollTimer.start();
+        if (!diskPollTimer.running)
+            diskPollTimer.start();
         // Prime values now instead of waiting one updateInterval — but only once.
         // Multiple consumers calling ensureRunning() in their Component.onCompleted
         // would race their reload() ops and drop in-flight reads (FileView warnings).
@@ -227,27 +239,36 @@ Singleton {
 
     // Register a persistent consumer (always-visible panel like bar).
     // While any persistent consumer is registered, auto-stop is disabled.
-    function keepAlive(): void {
-        root._persistentConsumers++;
+    function keepAlive(holder: var): void {
+        if (!holder)
+            root._anonymousHolders++;
+        else if (!root._holders.includes(holder))
+            root._holders = root._holders.concat([holder]);
         autoStopTimer.stop();
         ensureRunning();
     }
 
-    function releaseKeepAlive(): void {
-        root._persistentConsumers = Math.max(0, root._persistentConsumers - 1);
-        if (root._persistentConsumers === 0 && root._runningRequested)
+    function releaseKeepAlive(holder: var): void {
+        if (!holder)
+            root._anonymousHolders = Math.max(0, root._anonymousHolders - 1);
+        else
+            root._holders = root._holders.filter(other => other !== holder);
+        if (!root._held() && root._runningRequested)
             autoStopTimer.restart();
     }
 
     function stop(): void {
         root._runningRequested = false;
         root._primed = false;
+        // The last reading stays: a stopped service still knows the machine better than a 0 % (a widget resting behind a
+        // window shows it past the window's edge). Only the deltas restart.
         root.previousCpuStats = undefined;
-        root.cpuUsage = 0;
         root.previousCpuCoreStats = ({});
-        root.cpuCoreUsage = [];
         root.cpuFrequencyMhz = -1;
         root._gpuPollingAllowed = false;
+        nvidiaGpuProc.running = false;
+        intelGpuProc.running = false;
+        diskProc.running = false;
         pollTimer.stop();
         diskPollTimer.stop();
         autoStopTimer.stop();
@@ -258,14 +279,17 @@ Singleton {
         interval: root._autoStopDelayMs
         repeat: false
         onTriggered: {
-            if (root._persistentConsumers === 0)
+            if (!root._held())
                 root.stop();
         }
     }
 
     function _pollSensors(): void {
+        if (!root._runningRequested) return;
         fileMeminfo.reload();
+        fileMeminfo.text();
         fileStat.reload();
+        fileStat.text();
         fileCpuInfo.reload();
         fileCpuInfo.text();
         if (root._cpuTempPath !== "") { fileCpuTemp.reload(); fileCpuTemp.text(); }
@@ -289,45 +313,35 @@ Singleton {
     }
 
     function _readCpu(textStat: string): void {
-        // /proc/stat includes steal; guest times are already included in user/nice.
-        const cpuLine = textStat.match(/^cpu\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)(?:\s+(\d+))?/);
-        if (cpuLine) {
-            const stats = cpuLine.slice(1).map(v => Number(v ?? 0));
-            const total = stats.reduce((a, b) => a + b, 0);
-            // idle (stats[3]) + iowait (stats[4]) = not working
-            const idle = stats[3] + stats[4];
-
-            if (previousCpuStats) {
-                const totalDiff = total - previousCpuStats.total;
-                const idleDiff = idle - previousCpuStats.idle;
-                cpuUsage = totalDiff > 0 && idleDiff >= 0 ? root.clampPercentToUnit(1 - idleDiff / totalDiff) : 0;
-            }
-
-            previousCpuStats = {
-                total,
-                idle
-            };
-        }
-
         const previousCoreStats = root.previousCpuCoreStats;
         const nextCoreStats = ({});
         const nextCoreUsage = [];
         for (const line of textStat.split("\n")) {
-            const match = line.match(/^cpu(\d+)\s+(.+)$/);
+            const match = line.match(/^cpu(\d*)\s+(.+)$/);
             if (!match)
                 continue;
-            const index = Number(match[1]);
-            const stats = match[2].trim().split(/\s+/).map(Number);
+            const stats = match[2].trim().split(/\s+/).slice(0, 8).map(Number);
             if (stats.length < 5 || stats.some(value => !isFinite(value)))
                 continue;
             const total = stats.reduce((sum, value) => sum + value, 0);
             const idle = stats[3] + stats[4];
+            if (match[1] === "") {
+                const old = root.previousCpuStats;
+                if (old) {
+                    const totalDiff = total - old.total;
+                    const idleDiff = idle - old.idle;
+                    root.cpuUsage = totalDiff > 0 && idleDiff >= 0 ? root.clampPercentToUnit(1 - idleDiff / totalDiff) : 0;
+                }
+                root.previousCpuStats = { total, idle };
+                continue;
+            }
+            const index = Number(match[1]);
             const old = previousCoreStats[index];
             let usage = -1;
             if (old) {
                 const totalDiff = total - old.total;
                 const idleDiff = idle - old.idle;
-                if (totalDiff > 0)
+                if (totalDiff > 0 && idleDiff >= 0)
                     usage = root.clampPercentToUnit((totalDiff - idleDiff) / totalDiff);
             }
             nextCoreStats[index] = { total, idle };
@@ -381,7 +395,7 @@ Singleton {
     }
 
     function _pollDisk(): void {
-        if (!diskProc.running)
+        if (root._runningRequested && !diskProc.running)
             diskProc.running = true;
     }
 
@@ -406,19 +420,23 @@ Singleton {
 
     FileView {
         id: fileMeminfo
-        path: "/proc/meminfo"
-        onLoaded: root._readMemory(text())
+        // Empty paths retire in-flight reads and prevent eager startup I/O.
+        path: root._runningRequested ? "/proc/meminfo" : ""
+        preload: false
+        onLoaded: if (root._runningRequested) root._readMemory(text())
     }
     FileView {
         id: fileStat
-        path: "/proc/stat"
-        onLoaded: root._readCpu(text())
+        path: root._runningRequested ? "/proc/stat" : ""
+        preload: false
+        onLoaded: if (root._runningRequested) root._readCpu(text())
     }
     FileView {
         id: fileCpuInfo
-        path: "/proc/cpuinfo"
+        path: root._runningRequested ? "/proc/cpuinfo" : ""
         preload: false
         onLoaded: {
+            if (!root._runningRequested) return;
             const frequency = Number(text().match(/^cpu MHz\s*:\s*([\d.]+)/m)?.[1] ?? -1);
             root.cpuFrequencyMhz = frequency > 0 ? frequency : -1;
         }
@@ -428,21 +446,21 @@ Singleton {
     // These paths are auto-detected at startup
     FileView {
         id: fileCpuTemp
-        path: root._cpuTempPath
+        path: root._runningRequested ? root._cpuTempPath : ""
         preload: false
-        onLoaded: root.cpuTemp = root.validTemperature(Number(text()) / 1000)
-        onLoadFailed: root.cpuTemp = 0
+        onLoaded: if (root._runningRequested) root.cpuTemp = root.validTemperature(Number(text()) / 1000)
+        onLoadFailed: if (root._runningRequested) root.cpuTemp = 0
     }
     FileView {
         id: fileGpuTemp
-        path: root._gpuTempPath
+        path: root._gpuPollingAllowed ? root._gpuTempPath : ""
         preload: false
         onLoaded: { if (root._gpuPollingAllowed) root.gpuTemp = root.validTemperature(Number(text()) / 1000); }
-        onLoadFailed: root.gpuTemp = 0
+        onLoadFailed: if (root._gpuPollingAllowed) root.gpuTemp = 0
     }
     FileView {
         id: fileGpuUsage
-        path: root._gpuUsagePath
+        path: root._gpuPollingAllowed ? root._gpuUsagePath : ""
         preload: false
         onLoaded: {
             if (!root._gpuPollingAllowed) return;
@@ -450,41 +468,42 @@ Singleton {
             root.gpuUsageAvailable = !isNaN(value);
             root.gpuUsage = isNaN(value) ? 0 : root.clampPercentToUnit(value / 100);
         }
-        onLoadFailed: { root.gpuUsage = 0; root.gpuUsageAvailable = false; }
+        onLoadFailed: if (root._gpuPollingAllowed) { root.gpuUsage = 0; root.gpuUsageAvailable = false; }
     }
     FileView {
         id: fileGpuVramUsed
-        path: root._gpuDevice.length > 0 ? `${root._gpuDevice}/mem_info_vram_used` : ""
+        path: root._gpuPollingAllowed && root._gpuDevice.length > 0 ? `${root._gpuDevice}/mem_info_vram_used` : ""
         preload: false
         onLoaded: {
             if (!root._gpuPollingAllowed) return;
             const bytes = text().trim().length > 0 ? Number(text()) : NaN;
             root.gpuMemoryUsedGb = isFinite(bytes) && bytes >= 0 ? bytes / (1024 * 1024 * 1024) : -1;
         }
-        onLoadFailed: root.gpuMemoryUsedGb = -1
+        onLoadFailed: if (root._gpuPollingAllowed) root.gpuMemoryUsedGb = -1
     }
     FileView {
         id: fileGpuVramTotal
-        path: root._gpuDevice.length > 0 ? `${root._gpuDevice}/mem_info_vram_total` : ""
+        path: root._gpuPollingAllowed && root._gpuDevice.length > 0 ? `${root._gpuDevice}/mem_info_vram_total` : ""
         preload: false
         onLoaded: {
             if (!root._gpuPollingAllowed) return;
             const bytes = text().trim().length > 0 ? Number(text()) : NaN;
             root.gpuMemoryTotalGb = isFinite(bytes) && bytes > 0 ? bytes / (1024 * 1024 * 1024) : -1;
         }
-        onLoadFailed: root.gpuMemoryTotalGb = -1
+        onLoadFailed: if (root._gpuPollingAllowed) root.gpuMemoryTotalGb = -1
     }
     // Runtime PM status of the selected GPU; reading it does not wake the device.
     FileView {
         id: fileDGpuRuntimeStatus
-        path: root._dGpuRuntimeStatusPath
+        path: root._runningRequested && (Config.options?.resources?.monitorGpu ?? true) ? root._dGpuRuntimeStatusPath : ""
         preload: false
         onLoaded: {
+            if (!root._runningRequested) return;
             const state = text().trim();
             if (state === "active" || state === "unsupported") root._pollGpu();
             else root._clearGpu();
         }
-        onLoadFailed: root._clearGpu()
+        onLoadFailed: if (root._runningRequested) root._clearGpu()
     }
 
     // Auto-detect temperature sensor paths
@@ -513,7 +532,7 @@ Singleton {
 
     Process {
         id: detectTempSensors
-        command: ["python3", Quickshell.shellPath("scripts/detect_sensors.py")]
+        command: [Quickshell.shellPath("scripts/lib/accel-run"), "detect-sensors"]
         stdout: SplitParser {
             onRead: line => {
                 const split = line.indexOf(":");
@@ -538,7 +557,7 @@ Singleton {
                 LANG: "C",
                 LC_ALL: "C"
             })
-        command: ["/usr/bin/bash", "-c", "/usr/bin/lscpu | /usr/bin/grep 'CPU max MHz' | /usr/bin/awk '{print $4}'"]
+        command: ["bash", "-c", "lscpu | grep 'CPU max MHz' | awk '{print $4}'"]
         running: false
         stdout: StdioCollector {
             id: outputCollector
@@ -555,11 +574,12 @@ Singleton {
 
     Process {
         id: diskProc
-        command: ["/usr/bin/df", "-B1", "/"]
+        command: ["df", "-B1", "/"]
         running: false
         stdout: StdioCollector {
             id: diskCollector
             onStreamFinished: {
+                if (!root._runningRequested) return;
                 const lines = diskCollector.text.trim().split("\n");
                 if (lines.length >= 2) {
                     const parts = lines[1].split(/\s+/);

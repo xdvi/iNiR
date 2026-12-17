@@ -23,22 +23,30 @@ Singleton {
     readonly property var wallpaperThemingCfg: Config.options?.appearance?.wallpaperTheming ?? null
     readonly property var terminalAdjCfg: wallpaperThemingCfg?.terminalColorAdjustments ?? null
     readonly property string panelFamily: Config.options?.panelFamily ?? "ii"
-    readonly property bool waffleUsesMainWallpaper: Config.options?.waffles?.background?.useMainWallpaper ?? true
-    // What iRiS asks of the system's mode and of the apps' surfaces: both are read by switchwall.sh, so a change regenerates.
-    readonly property string irisSchemeChoice: panelFamily === "iris" ? String(Config.options?.iris?.appearance?.scheme ?? "auto") : "auto"
-    readonly property bool irisMaterialApps: panelFamily === "iris" && (Config.options?.iris?.appearance?.materialForApps ?? true)
+    readonly property bool familyUsesMainWallpaper: {
+        const key = Plugins.settingKey(panelFamily, "wallpaper")
+        return key.length === 0 || (Config.getNestedValue(key + ".useMainWallpaper", true) ?? true)
+    }
+    // What the active family asks of the system's mode and of the apps' surfaces (its plugin.json settings `scheme`,
+    // `appsSurface`): both are read by switchwall.sh, so a change regenerates.
+    readonly property string familySchemeChoice: String(Plugins.setting(panelFamily, "scheme", "auto"))
+    readonly property bool familyAppsSurface: Boolean(Plugins.setting(panelFamily, "appsSurface", false))
     property string appsSurfaceSeed: ""
+    property string appsRoleGeneration: ""
     // A scheme the person picks is also their saved preference, so Auto keeps what they last saw instead of an older toggle.
-    onIrisSchemeChoiceChanged: {
-        if (!Config.ready || irisSchemeChoice === "auto") return
-        const wantDark = irisSchemeChoice === "dark"
+    // After the change has gone out: written from inside it, the config write woke this very binding (a binding loop on
+    // every scheme switch).
+    onFamilySchemeChoiceChanged: Qt.callLater(root.keepSchemePreference)
+    function keepSchemePreference(): void {
+        if (!Config.ready || root.familySchemeChoice === "auto") return
+        const wantDark = root.familySchemeChoice === "dark"
         if ((Config.options?.appearance?.customTheme?.darkmode ?? true) !== wantDark)
             Config.setNestedValue("appearance.customTheme.darkmode", wantDark)
     }
     readonly property string liveRegenSignature: JSON.stringify({
         theme: currentTheme,
         panelFamily: root.panelFamily,
-        waffleUsesMainWallpaper: root.waffleUsesMainWallpaper,
+        familyUsesMainWallpaper: root.familyUsesMainWallpaper,
         paletteType: Config.options?.appearance?.palette?.type ?? "auto",
         themingWallpaperPath: Wallpapers.effectiveWallpaperPath ?? "",
         enableAppsAndShell: wallpaperThemingCfg?.enableAppsAndShell ?? true,
@@ -57,17 +65,35 @@ Singleton {
         termBackgroundBrightness: terminalAdjCfg?.backgroundBrightness ?? 0.5,
         softenColors: Config.options?.appearance?.softenColors ?? true,
         autoDarkLightMode: wallpaperThemingCfg?.autoDarkLightMode ?? false,
-        irisScheme: root.irisSchemeChoice === "ink" ? "light" : root.irisSchemeChoice,
-        irisMaterialApps: root.irisMaterialApps,
+        // Light schemes by another name (iRiS's ink) regenerate nothing.
+        familyScheme: ["auto", "dark"].includes(root.familySchemeChoice) ? root.familySchemeChoice : "light",
+        preferredDarkMode: root.familySchemeChoice === "auto" && !(wallpaperThemingCfg?.autoDarkLightMode ?? false)
+            ? (Config.options?.appearance?.customTheme?.darkmode ?? true) : null,
+        familyAppsSurface: root.familyAppsSurface,
     })
     property string _lastLiveRegenSignature: ""
     property string _lastPanelFamily: ""
     property real _lastRegenTimestamp: 0
     property bool _regenPending: false
     readonly property int _regenCooldownMs: 700
+    readonly property bool autoRegenBlocked: !Config.ready || Config.persistencePending
+        || Wallpapers._applyInProgress || autoRegenProc.running
+    onAutoRegenBlockedChanged: {
+        if (!root.autoRegenBlocked && root._regenPending)
+            Qt.callLater(root.regenerateAutoTheme)
+    }
+
+    Process {
+        id: autoRegenProc
+        onExited: (code, status) => {
+            if (code !== 0)
+                console.warn("[ThemeService] Auto palette generation failed:", code)
+        }
+    }
 
     onCurrentThemeChanged: {
         if (Config.ready) {
+            if (!root.isAutoTheme && autoRegenProc.running) root._regenPending = true
             root._log("[ThemeService] currentTheme changed to:", currentTheme, "- applying");
             Qt.callLater(() => applyCurrentTheme(defaultApplyExternal));
         }
@@ -103,10 +129,6 @@ Singleton {
                 MaterialThemeLoader.applySchemeVariant(seedColor, paletteType, mode)
             } else {
                 ThemePresets.applyPreset(themeId, applyExternal);
-                if (applyExternal && vesktopEnabled) {
-                    root._log("[ThemeService] Manual setTheme requesting Vesktop regeneration")
-                    root._triggerVesktopThemeGeneration()
-                }
             }
         }
         root._log("[ThemeService] setTheme completed");
@@ -122,9 +144,10 @@ Singleton {
                 updates[`appearance.customTheme.${key}`] = colors[key]
         }
         Config.setNestedValues(updates)
-        ThemePresets.applyPreset("custom")
         if (root.currentTheme !== "custom")
             root.setTheme("custom")
+        else
+            ThemePresets.applyPreset("custom")
     }
 
     // ── Global style ────────────────────────────────────────────────────
@@ -135,10 +158,11 @@ Singleton {
     // silently inherited material's corner style.
 
     function cornerStyleForGlobalStyle(styleId: string): int {
-        const styles = Config.options?.appearance?.globalStyleCornerStyles
+        const styles = Appearance.styleConfig?.globalStyleCornerStyles
         switch (styleId) {
         case "cards": return styles?.cards ?? 3
         case "aurora": return styles?.aurora ?? 1
+        case "liquid": return styles?.liquid ?? 1
         case "inir": return styles?.inir ?? 1
         case "angel": return styles?.angel ?? 1
         case "regalia": return styles?.regalia ?? 1
@@ -156,18 +180,31 @@ Singleton {
         // Hug (0) leaves no float gap for angel's escalonado shadows to land in.
         if (styleId === "angel" && cornerStyle === 0)
             cornerStyle = 1
-        Config.setNestedValues({
-            "appearance.globalStyle": styleId,
-            "dock.cardStyle": cards,
-            "sidebar.cardStyle": cards,
-            "bar.cornerStyle": cornerStyle
-        })
+        // The style lives where the active family keeps it (plugin.json settings.globalStyle); its cards and corner
+        // presets go to the bar, dock and sidebars of the family that owns that style.
+        const styleKey = Plugins.settingKey(Plugins.active, "globalStyle")
+        if (styleKey.length === 0)
+            return
+        const owner = styleKey.split(".")[0]
+        const values = {}
+        values[`${styleKey}.globalStyle`] = styleId
+        values[`${owner}.dock.cardStyle`] = cards
+        values[`${owner}.sidebar.cardStyle`] = cards
+        values[`${owner}.bar.cornerStyle`] = cornerStyle
+        Config.setNestedValues(values)
     }
 
-    readonly property var globalStyles: ["material", "cards", "aurora", "inir", "angel", "regalia", "zzz", "cookie", "editorial"]
+    readonly property var globalStyles: ["material", "cards", "aurora", "liquid", "inir", "angel", "regalia", "zzz", "cookie", "editorial"]
 
+    /// The Global Style every Material surface and desktop widget follows: material, cards, aurora, liquid, inir,
+    /// angel, regalia, zzz, cookie or editorial.
+    ///
+    /// ```kdl
+    /// Mod+Alt+S { spawn "inir" "globalStyle" "set" "aurora"; }
+    /// ```
     IpcHandler {
         target: "globalStyle"
+        /// Switch to a style by name, with its bar corner and card defaults
         function set(style: string): string {
             const id = String(style ?? "").trim().toLowerCase()
             if (!root.globalStyles.includes(id))
@@ -175,12 +212,21 @@ Singleton {
             root.setGlobalStyle(id)
             return id
         }
-        function get(): string { return Config.options?.appearance?.globalStyle ?? "material" }
+        /// Return the active style
+        function get(): string { return Appearance.styleId }
+        /// List the styles
         function list(): string { return root.globalStyles.join(", ") }
     }
 
+    /// The system's light or dark mode, the one the shell and your apps share. With iRiS keeping a scheme (Dark, Ink
+    /// or Light), `set` moves that scheme too.
+    ///
+    /// ```kdl
+    /// Mod+Alt+L { spawn "inir" "colorMode" "set" "toggle"; }
+    /// ```
     IpcHandler {
         target: "colorMode"
+        /// `dark`, `light` or `toggle`
         function set(mode: string): string {
             const wanted = String(mode ?? "").trim().toLowerCase()
             if (wanted === "toggle") { Appearance.toggleDarkMode(); return "toggled" }
@@ -189,13 +235,16 @@ Singleton {
             else if (Appearance.m3colors.darkmode !== (wanted === "dark")) Appearance.toggleDarkMode()
             return wanted
         }
+        /// JSON: the mode in use, the colour theme, the saved choice, whether the wallpaper decides and iRiS's scheme
         function get(): string {
             return JSON.stringify({
                 mode: Appearance.m3colors.darkmode ? "dark" : "light",
                 colourTheme: root.currentTheme,
                 saved: (Config.options?.appearance?.customTheme?.darkmode ?? true) ? "dark" : "light",
                 fromWallpaper: wallpaperThemingCfg?.autoDarkLightMode ?? false,
-                irisScheme: root.irisSchemeChoice
+                familyScheme: root.familySchemeChoice,
+                // v2.33's name for it: scripts written against it keep reading.
+                irisScheme: root.familySchemeChoice
             })
         }
     }
@@ -204,8 +253,7 @@ Singleton {
         root._log("[ThemeService] Triggering Vesktop theme generation wrapper")
         Qt.callLater(() => {
             Quickshell.execDetached([
-                "/usr/bin/bash",
-                Directories.scriptsPath + "/colors/system24_palette.sh"
+                Directories.accelPath, "system24-themegen"
             ]);
         });
     }
@@ -244,10 +292,6 @@ Singleton {
                 }
             } else {
                 ThemePresets.applyPreset(currentTheme, applyExternal);
-                if (applyExternal && vesktopEnabled) {
-                    root._log("[ThemeService] applyCurrentTheme manual branch requesting Vesktop regeneration")
-                    root._triggerVesktopThemeGeneration()
-                }
             }
         }
         root.ready = true;
@@ -255,6 +299,12 @@ Singleton {
 
     function regenerateAutoTheme(): void {
         root._log("[ThemeService] regenerateAutoTheme called");
+        // Do not acknowledge a request until its config is on disk and
+        // the preceding wallpaper/palette job has finished.
+        if (root.isAutoTheme && root.autoRegenBlocked) {
+            root._regenPending = true
+            return
+        }
         const now = Date.now()
         const elapsed = now - root._lastRegenTimestamp
         if (elapsed < root._regenCooldownMs) {
@@ -278,12 +328,12 @@ Singleton {
             // Force full regeneration from wallpaper (includes terminals, GTK, etc)
             const themingPath = Wallpapers.currentThemingWallpaperPath()
             const paletteType = Config.options?.appearance?.palette?.type ?? "auto"
-            const command = [Directories.wallpaperSwitchScriptPath, "--noswitch"]
+            const command = [...Directories.wallpaperSwitchCommand, "--noswitch", "--auto-only"]
             if (paletteType !== "auto")
                 command.push("--type", paletteType)
             if (themingPath && themingPath.length > 0)
                 command.push("--image", themingPath)
-            Quickshell.execDetached(command);
+            autoRegenProc.exec(command)
         } else {
             // For manual presets, re-apply (variant-aware)
             const paletteType = Config.options?.appearance?.palette?.type ?? "auto"
@@ -304,20 +354,23 @@ Singleton {
     function _tryLiveRegenerateFromConfig(): void {
         if (!Config.ready) return
         if (root.liveRegenSignature === root._lastLiveRegenSignature) return
-        // Always track the signature — even when not on auto theme.
-        // Otherwise switching manual→auto sees the stale auto signature
-        // and skips regeneration.
-        root._lastLiveRegenSignature = root.liveRegenSignature
-
-        // Detect family change — switchwall.sh is family-aware so the full
-        // pipeline must re-run even for manual themes (different wallpaper
-        // resolution, different external-app color targets).
+        // Manual presets only need a new application on a family change.
         const familyChanged = root.panelFamily !== root._lastPanelFamily
-        root._lastPanelFamily = root.panelFamily
-
-        if (!isAutoTheme && !familyChanged) return
-        // Skip if a direct Wallpapers.apply() already launched switchwall.sh
-        if (Wallpapers._applyInProgress) return
+        if (!root.isAutoTheme && !familyChanged) {
+            root._lastLiveRegenSignature = root.liveRegenSignature
+            return
+        }
+        // A direct wallpaper apply covers a change of source alone. It
+        // must not swallow a simultaneous scheme, role or target change.
+        if (root.isAutoTheme && Wallpapers._applyInProgress && !familyChanged && root._lastLiveRegenSignature.length > 0) {
+            const previous = JSON.parse(root._lastLiveRegenSignature)
+            const next = JSON.parse(root.liveRegenSignature)
+            previous.themingWallpaperPath = next.themingWallpaperPath
+            if (JSON.stringify(previous) === root.liveRegenSignature) {
+                root._lastLiveRegenSignature = root.liveRegenSignature
+                return
+            }
+        }
         root.regenerateAutoTheme()
     }
 

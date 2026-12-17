@@ -7,7 +7,7 @@ import Quickshell
 import Quickshell.Io
 
 /*
- * System updates service for pacman/checkupdates and XBPS.
+ * System updates service for pacman/checkupdates, XBPS and moss.
  */
 Singleton {
     id: root
@@ -15,8 +15,43 @@ Singleton {
     property bool available: false
     property int count: 0
     property string _backend: ""
-    property string _availabilityOutput: ""
-    
+    property int _probeIndex: 0
+    property bool _idleIo: false
+    readonly property var _backends: ["pacman", "xbps", "moss"]
+    readonly property var _probes: [["checkupdates", "--help"], ["xbps-install", "-V"], ["moss", "--version"]]
+    readonly property bool hasVisibleConsumer: {
+        const options = Config.options
+        const panels = Array.from(options?.enabledPanels ?? [])
+        switch (String(options?.panelFamily ?? "")) {
+        case "ii": {
+            const bar = options?.material?.bar
+            if (!panels.includes("iiBar") || bar?.appearanceStyle !== "m3")
+                return false
+            const layouts = bar?.m3?.layouts ?? {}
+            return ["leftLayout", "middleLayout", "rightLayout"].some(zone =>
+                Array.from(layouts[zone] ?? []).includes("updatesCount"))
+        }
+        case "waffle":
+            return panels.includes("wBar")
+        case "iris": {
+            const bar = options?.iris?.bar
+            const upright = ["left", "right"].includes(String(bar?.position ?? "top"))
+            const zoned = bar?.layout === "full" || (!upright && ["pods", "menubar"].includes(String(bar?.layout)))
+            const zonedUpdates = zoned && [bar?.fullStart, bar?.fullCenter, bar?.fullEnd]
+                .some(list => Array.from(list ?? []).includes("updates"))
+            return panels.includes("irisBar")
+                && (zonedUpdates || Array.from(bar?.pieces ?? []).includes("updates")
+                    || options?.iris?.bubbles?.extras?.updates?.enable === true)
+        }
+        default:
+            return false
+        }
+    }
+    onHasVisibleConsumerChanged: {
+        if (hasVisibleConsumer && available)
+            Qt.callLater(() => root.refresh())
+    }
+
     readonly property bool updateAdvised: available && count > (Config.options?.updates?.adviseUpdateThreshold ?? 75)
     readonly property bool updateStronglyAdvised: available && count > (Config.options?.updates?.stronglyAdviseUpdateThreshold ?? 200)
 
@@ -27,16 +62,17 @@ Singleton {
         if (checkUpdatesProc.running) return;
         root._checkOutput = null
         root._checkExit = -1
-        checkUpdatesProc.command = root._backend === "xbps"
-            ? ["xbps-install", "-nu"]
-            : ["checkupdates"]
+        // checkupdates syncs a copy of the package databases: background work, at nice 19 and idle IO.
+        const prefix = ["nice", "-n", "19"].concat(root._idleIo ? ["ionice", "-c", "3"] : [])
+        checkUpdatesProc.command = prefix.concat(root._backend === "xbps" ? ["xbps-install", "-nu"]
+            : root._backend === "moss" ? ["moss", "pkg", "list", "--sync"] : ["checkupdates"])
         checkUpdatesProc.running = true;
     }
 
     Timer {
         interval: (Config.options?.updates?.checkInterval ?? 120) * 60 * 1000
         repeat: true
-        running: Config.ready
+        running: Config.ready && root.available && root.hasVisibleConsumer
         onTriggered: {
             print("[Updates] Periodic update check due")
             root.refresh();
@@ -45,39 +81,43 @@ Singleton {
 
     Timer {
         id: availabilityDefer
-        interval: 1500
+        // Nobody reads the count at boot; the first check waits for the desktop to settle.
+        interval: 20000
         repeat: false
+        running: Config.ready && root.hasVisibleConsumer && !root.available
         onTriggered: {
-            root._availabilityOutput = ""
+            if (!root.hasVisibleConsumer) return
+            root._probeIndex = 0
             checkAvailabilityProc.running = true
         }
     }
 
-    Connections {
-        target: Config
-        function onReadyChanged() {
-            if (Config.ready) availabilityDefer.start()
-        }
-    }
-
-    Component.onCompleted: if (Config.ready) availabilityDefer.start()
-
     Process {
         id: checkAvailabilityProc
         running: false
-        command: ["/usr/bin/bash", "-c",
-            "if command -v checkupdates &>/dev/null; then printf 'pacman\\n'; " +
-            "elif command -v xbps-install &>/dev/null; then printf 'xbps\\n'; " +
-            "else exit 1; fi"
-        ]
-        stdout: SplitParser {
-            splitMarker: ""
-            onRead: data => { root._availabilityOutput += data }
+        command: ["env"].concat(root._probes[root._probeIndex])
+        stdout: StdioCollector {}
+        stderr: StdioCollector {}
+        onExited: code => {
+            if (code !== 126 && code !== 127) {
+                root._backend = root._backends[root._probeIndex]
+                ioniceProbe.running = true
+            } else if (root._probeIndex + 1 < root._probes.length) {
+                root._probeIndex++
+                Qt.callLater(() => { checkAvailabilityProc.running = true })
+            }
         }
-        onExited: (exitCode, exitStatus) => {
-            root._backend = exitCode === 0 ? root._availabilityOutput.trim() : ""
-            root.available = root._backend.length > 0
-            root.refresh();
+    }
+
+    Process {
+        id: ioniceProbe
+        command: ["env", "ionice", "--version"]
+        stdout: StdioCollector {}
+        stderr: StdioCollector {}
+        onExited: code => {
+            root._idleIo = code === 0
+            root.available = true
+            if (root.hasVisibleConsumer) root.refresh()
         }
     }
 

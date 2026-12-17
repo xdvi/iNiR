@@ -1,139 +1,157 @@
 # Architecture Overview
 
-How iNiR is put together, from the highest level down to the part that matters for your question.
-
-## The 30-second version
-
-The core shell is one Quickshell/QML runtime. Bars, panels, config and most service state live in that process, while system integration deliberately crosses into D-Bus, compositor sockets and helper subprocesses/daemons where that work does not belong in QML.
+iNiR runs its main shell in one QML process, with separate entry points for standalone windows. See [Compositors](COMPOSITORS.md) for supported and experimental compositor integration. This repository is the base: the services, the
+config, the kit, the surfaces every look shares, setup and update. Everything you see on top of it (the families,
+Designs, themes, widgets, web apps) is a plugin from [inir-hub](https://github.com/snowarch/inir-hub).
 
 ```
 Your apps
    |
-iNiR shell (bar, panels, notifications, settings, everything)
+iNiR: the base (services, config, shared surfaces) + the family you picked, from the hub
    |
-Quickshell (QML shell framework)
+qs-rs: Quickshell in Rust, with its own Qt (Quickshell when qs-rs can't start)
    |
-Niri compositor (windows, rendering, input)
-   |
-Wayland protocol --> GPU
+Compositor (windows, rendering, input)
 ```
 
-## Entry point
+## The pieces
 
-`shell.qml` is the root. It's a `ShellRoot` (Quickshell-specific, not a regular QML Item). On load it:
+The core native runtime, accelerator and CLI are distributed as pinned prebuilt binaries. Installation and optional dependency handling depend on the distribution.
 
-1. Force-instantiates critical singletons (Idle, PowerProfilePersistence)
-2. Waits for `Config.ready` (JSON config loaded from disk)
-3. Applies the current theme
-4. Loads the selected family's small critical host for first-frame surfaces
-5. After the entry frame, enables deferred services and the thin `ShellIiPanels.qml` / `ShellWafflePanels.qml` / `ShellIrisPanels.qml` wrapper, which loads the corresponding `modules/*/Shell*PanelsImpl.qml`
+| Piece | Job | Reaches you through |
+|---|---|---|
+| iNiR (this repo) | The base, in QML, plus setup and update | `git clone` + `./setup install`, then `inir update` |
+| [inir-hub](https://github.com/snowarch/inir-hub) | Every plugin: the four families, components, themes, widgets, web apps | [inir.space/hub](https://inir.space/hub); setup and update install the families your config uses |
+| [qs-rs](https://github.com/snowarch/qs-rs) | The runtime: Quickshell rewritten in Rust, bundled with its own Qt | A release bundle, pinned by sha256 in `sdata/prebuilt.json` |
+| [inir-accel](https://github.com/snowarch/inir-accel) | What the shell runs in the background: colours, thumbnails, sensors, search | A release binary, pinned the same way |
+| [inir-cli](https://github.com/snowarch/inir-cli) | The `inir` command: IPC, doctor, update, `inir hub` | A release binary, pinned the same way |
+| [iNiR Files](https://github.com/snowarch/inir-files) | Standalone file manager launched with `inir-files [PATH]` | The `inir-files` bundle pinned in `sdata/prebuilt.json` |
+| [inir-site](https://github.com/snowarch/inir-site) | [inir.space](https://inir.space): these docs, the hub catalogue, the release manifest | Built from every repo's `docs/` and the hub's main branch |
 
-Boot phases are recorded to `~/.cache/inir/last-boot.json`; `inir status` can report the measured phase breakdown instead of relying on a fixed startup-time claim.
+### Files and the shell
 
-## Three panel families
+As of 2026-12-13 the prerelease base pins Files 0.2.4 and qs-rs 0.1.18. Files runs in its own qs-rs process. All its windows share that process and communicate with `inir-files-core` over JSON lines. The shell provides the palette and UI language. Files owns its preferences and file operations. Measure its two processes separately from the shell.
 
-The shell has three separate visual identities that share the same services layer:
+## The base and the plugins
 
-**Material ii** uses the shared `Appearance` system with nine global styles: material, cards, aurora, inir, angel, regalia, zzz, cookie and editorial. Bar at the top/edge. Sidebars from the edges. Overview launcher.
+- **Material (ii)**: the default. Bar on an edge, sidebars, overview, ten global styles.
+- **Waffle**: Windows 11 layouts, with a taskbar at the bottom.
+- **iRiS**: one Island that sits on any edge or becomes a full-width bar, plus a Dock.
+- **NiHiL**: its own panel, dashboard and settings, with distinct typography and controls.
 
-**Waffle** uses Windows 11 Fluent Design. Taskbar at the bottom. Start menu. Action center. Notification center. Its layout/components remain Waffle-owned while `Looks` can adapt colors/material semantics from the selected global style.
+Only one family runs at a time; Super+Shift+W cycles them. A plugin is a folder with a `plugin.json`, installed to
+`~/.local/share/inir/plugins/<id>` and linked at its `provides` path (a family at `modules/<id>`).
+`services/Plugins.qml` lists them and hands the base their parts by name; a part a family doesn't declare comes back
+empty and the base falls back:
 
-**iRiS** uses its own `IrisStyle` system. Its Island can live on any edge or become a full-width bar, the Dock can move independently, and pieces can attach to the chassis or float on the desktop. Studio and shareable Themes edit the family without changing ii or Waffle.
-
-They're mutually exclusive at runtime. Switch with `Super+Shift+W`. All three read from the same Config singleton and shared services, while their presentation stays family-owned through `Appearance.*`, `Looks.*` or `IrisStyle.*`.
-
-More details: [Panel Families](PANEL_FAMILIES.md)
-
-## Services layer
-
-70+ QML singletons handle everything that isn't pure UI:
-
-- **Compositor IPC**: NiriService talks to Niri via socket, gets workspace/window/output state
-- **System integration**: Audio (PipeWire), Network (NetworkManager), Bluetooth (BlueZ), Battery (UPower)
-- **Data management**: Notifications, clipboard history, events, weather, calendar sync
-- **Theming**: MaterialThemeLoader watches `colors.json`, ThemeService orchestrates the pipeline
-- **Content**: AI chat (Gemini/OpenAI/Ollama), YT Music player, anime tracking
-
-Services are registered in `services/qmldir` and available everywhere as singletons.
-
-Full catalog: [Services Catalog](SERVICES.md)
-
-## Config system
-
-One JSON file, one QML schema, one write method:
-
-- **Schema**: `modules/common/Config.qml` (~60 top-level sections)
-- **User file**: `~/.config/inir/config.json` (canonical; legacy installs are preserved through the compatibility resolver/symlink)
-- **Defaults**: `defaults/config.json`
-- **Write**: `Config.setNestedValue("section.key", value)` (the only way that persists)
-- **Read**: `Config.options?.section?.key ?? fallback`
-
-Users configure everything through the graphical Settings UI. The JSON file is an implementation detail they shouldn't need to touch.
-
-More details: [Config System](CONFIG_SYSTEM.md)
-
-## Theming pipeline
-
-Pick a wallpaper and the entire system follows:
-
-```
-Wallpaper image
-   |
-generate_colors_material.py (Material You color extraction)
-   |
-colors.json (full Material 3 palette)
-   |
-MaterialThemeLoader (QML file watcher)
-   |
-Appearance tokens (400+ color/size/animation properties)
-   |
-Every UI component
-   |
-External apps (GTK, terminals, Firefox, VS Code, Discord...)
+```text
+shell.qml             -> Plugins.part(family, "critical")      first frame
+shell.qml             -> Plugins.part(family, "panels")        everything else
+shell.qml             -> Plugins.part(id, "panel")             a component's panel, worn with the families it lists
+settings.qml          -> Plugins.part(family, "settingsApp")   its Settings window (iRiS keeps Settings in the shell)
+welcome.qml           -> Plugins.part(family, "welcome")       its own steps in the first-run wizard
+shared surfaces       -> Plugins.part(family, "lockSurface")   what a family draws on a shared surface
+ShellLayoutController -> Plugins.part(family, "layout")        where its bar, dock and sidebars sit
+Config                -> Plugins.part(family, "config")        the schema of its own config section
 ```
 
-The pipeline also supports 46 built-in theme presets (Catppuccin, Gruvbox, Nord, etc.) that bypass wallpaper extraction and inject colors directly.
+The base never names a family. What it honours for one is declared in that family's `plugin.json` or answered by the
+family's verbs (`GlobalStates.familyVerb`). A family may use `modules/shared`, `modules/common` and `services`;
+nothing uses a family. Each family's config subtree (`material.*`, `waffles.*`, `iris.*`, `nihil.*`) ships with it and stays
+untouched while it is not installed; the shell's own sections hold what every family shares. See
+[Panel Families](PANEL_FAMILIES.md) and [Hub](HUB.md).
 
-More details: [Theming Architecture](THEMING_ARCHITECTURE.md)
+## How a start goes
 
-## Directory structure
+1. `shell.qml` forces the startup-critical singletons and IPC routers and waits for `Config.ready`.
+2. It applies the theme and loads the family's `critical` part: the surfaces of the first frame.
+3. After that frame (`GlobalStates.deferredPanelsReady`) it loads the family's `panels` part. Each panel exists only
+   while it is enabled (`enabledPanels`) and its conditions hold.
+4. Background services start staggered after the first paint; scripts and inir-accel do the work that should not live
+   in QML.
 
-A simplified map of what lives where:
+The full timeline is in [Runtime and Boot](RUNTIME.md).
 
-| Directory | What's in it | Risk level |
-|-----------|-------------|------------|
-| `modules/common/` | Config, Appearance, shared widgets | Critical |
-| `services/` | 70+ system integration singletons | High |
-| `scripts/inir` | CLI launcher (~3600 lines of bash) | High |
-| `sdata/` | Install, update, migrations | High |
-| `defaults/` | Shipped default config and app configs | Medium |
-| `modules/bar/` | Top bar (ii family) | Normal |
-| `modules/waffle/` | Complete Windows 11 family | Normal |
-| `modules/sidebar/` | Physical sidebar hosts and live layout behavior | High |
-| `modules/sidebarLeft/` | Semantic feature content: AI chat, YT Music, widgets | Normal |
-| `modules/sidebarRight/` | Semantic system content: toggles, calendar, tools | Normal |
-| `translations/` | i18n strings (18 locales) | Low |
+## Where code goes
 
-Full breakdown: [Project Map](PROJECT_MAP.md)
+| Path | What |
+|---|---|
+| `shell.qml`, `settings.qml`, `welcome.qml`, `killDialog.qml` | Entries: the shell, the Settings window, the first-run wizard, the close dialog |
+| `GlobalStates.qml`, `qmldir` | Transient state (what is open, the lock, the family transition), never saved |
+| `services/` | UI-less state: audio, network, Niri, media, notifications, wallpapers, theme; `deferred/` after the first frame |
+| `modules/common/` | The kit: `Config`, `Appearance`, widgets, functions, the wizard's pages |
+| `modules/shared/` | Surfaces more than one family loads: background and desktop widgets, lock, overview, clipboard, region selector, session screen, overlay, OSK |
+| `modules/<family>/` | The installed families, linked in from the hub (not in this repository) |
+| `scripts/` | What runs on your machine: the `inir` launcher, colour generation and app theming, media and capture helpers |
+| `setup`, `sdata/` | Install, update, uninstall, doctor, distro data, the pinned binaries (`prebuilt.json`) |
+| `defaults/` | The fresh-install profile: `config.json`, the Niri config, colour templates |
+| `dots/` | The app configs setup offers (terminals, fish, Kvantum, the SDDM theme) |
+| `assets/` | Fonts the base draws with, icons, the factory wallpaper, Kira's poses |
+| `translations/` | The strings the base shows, 18 languages; a family keeps its own |
+| `nix/`, `flake.nix`, `Makefile` | Nix and packaged installs |
+| `docs/` | These pages, published at [inir.space/docs](https://inir.space/docs) |
 
-## Distribution
+A new look, Design, theme or widget is a plugin in inir-hub, never a folder here.
 
-iNiR ships as a git repo with an interactive installer:
+## Config
+
+- Schema: `modules/common/ConfigOptions.qml` (a `JsonAdapter` that `Config.qml` fills from your file), plus each
+  family's subtree from its `plugin.json`. `defaults/config.json` is the fresh-install profile.
+- Your file: `~/.config/inir/config.json`, persisted settings, which may include default values. Missing keys use the schema's defaults; this is not necessarily a minimal diff. A key that moves reaches your file at load
+  (`ConfigMigrations.js`); setup never overwrites it.
+- Read `Config.options.path.to.key`; write only with `Config.setNestedValue("path.to.key", value)`.
+
+See [Config System](CONFIG_SYSTEM.md).
+
+## IPC
+
+`IpcHandler { target: "name" }` in QML, called as `inir <target> <function> [args]`. Every function declares its
+return type. A `///` comment above the handler and above each function says what it does; the [IPC page](IPC.md),
+`inir help` and tab completion are built from those comments.
+
+## Colours
+
+```
+Wallpaper
+  -> inir-accel switchwall-native -> material-colors
+  -> colors.json
+  -> MaterialThemeLoader
+  -> each family's tokens (Appearance, Lattice, IrisStyle, NihilStyle)
+  -> every surface, then external apps (inir-accel applycolor-native)
+```
+
+Built-in presets skip the wallpaper step and set colours directly. Apps are themed from `defaults/colors/targets/` and
+each installed plugin's `colors/targets/`. See [Theming Architecture](THEMING_ARCHITECTURE.md).
+
+## Install and update
 
 ```bash
-git clone https://github.com/snowarch/inir.git
-cd inir
-./setup install
+git clone https://github.com/snowarch/inir.git && cd inir
+./setup install          # interactive; -y for no questions
+inir update              # snapshot, pull, plugins and binaries, sync, restart
+./setup rollback         # back to a snapshot
 ```
 
-Three install topologies are recognized:
+- **repo-copy**: the normal install. The checkout is the update source; the runtime is synced to
+  `~/.config/quickshell/inir/`.
+- **repo-link**: the runtime points at the checkout itself.
+- **package-managed**: `make install`, a distro package or Nix owns the runtime and its updates.
 
-- **repo-copy**: normal `./setup install`, with the checkout as update source and a synchronized runtime at `~/.config/quickshell/inir/`
-- **repo-link**: development/runtime points at the checkout itself
-- **package-managed**: `make install`, distro packages or Nix own a system-prefix runtime and its updates
+An update fetches the plugins and binaries you need before touching anything, so a missing one stops it with the old
+shell intact; a shell that won't start after it rolls back to the snapshot. The systemd unit is wired through a wants
+link on `niri.service`, not `graphical-session.target`, so it never starts under another desktop. See
+[Install](INSTALL.md) and [Setup and Update](SETUP.md).
 
-Updates: `./setup update` or `inir update` (git pull + sync + migrate + restart).
+## Running it
 
-The systemd service wires to the compositor via wants links, not `graphical-session.target` (which would also start on KDE/GNOME).
+```bash
+inir restart             # the shell runs as inir.service; never a bare `qs`
+inir logs | tail -50
+inir doctor
+```
 
-More details: [Installation](INSTALL.md), [Setup & Update](SETUP.md)
+## What a change reaches
+
+The shared contracts reach everyone: the config schema and defaults, the tokens, the startup order (`shell.qml`),
+`GlobalStates.qml`, and any service many surfaces use. A change to one panel or one settings page stays local. If it
+changes what people see, these docs change with it.

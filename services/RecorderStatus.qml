@@ -2,6 +2,7 @@ pragma Singleton
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import Qt.labs.folderlistmodel
 import Quickshell
 import Quickshell.Io
 import qs.modules.common
@@ -41,6 +42,58 @@ Singleton {
     property real recordingStartTime: 0
     // Elapsed seconds since recording started, updated every second
     property int elapsedSeconds: 0
+
+    // Settings may request this once, without adding any idle GPU probe to the shell.
+    property var recordingVideoCodecs: []
+    property bool recordingCapabilitiesRequested: false
+    function requestRecordingCapabilities(): void {
+        if (!recordingCapabilitiesRequested) {
+            recordingCapabilitiesRequested = true
+            recordingCapabilityProcess.running = true
+        }
+    }
+
+    Process {
+        id: recordingCapabilityProcess
+        command: Directories.recordCommand.concat(["--probe-capabilities"])
+        stdout: StdioCollector {
+            id: recordingCapabilityOutput
+        }
+        onExited: exitCode => {
+            if (exitCode !== 0)
+                return
+            try {
+                const payload = JSON.parse(recordingCapabilityOutput.text)
+                root.recordingVideoCodecs = Array.isArray(payload.videoCodecs) ? payload.videoCodecs : []
+            } catch (e) {
+                root.recordingVideoCodecs = []
+            }
+        }
+    }
+
+    // Presets share one owner, regardless of the family drawing Settings.
+    function applyQualityPreset(preset: string): void {
+        const profiles = {
+            compact: [30, 6000, 128, "medium"],
+            balanced: [60, 12000, 192, "high"],
+            quality: [60, 16000, 192, "very_high"],
+            master: [60, 28000, 256, "ultra"]
+        }
+        const profile = profiles[preset]
+        if (profile) {
+            const values = {
+                accelerationMode: "auto", videoCodec: "auto", audioCodec: "aac",
+                fps: profile[0], videoBitrateKbps: profile[1], audioBitrateKbps: profile[2],
+                videoQuality: profile[3], bitrateMode: "qp", frameRateMode: "vfr", pixelFormat: "yuv420p"
+            }
+            const updates = {"screenRecord.qualityPreset": preset}
+            for (const key in values)
+                updates["screenRecord." + key] = values[key]
+            Config.setNestedValues(updates)
+        } else {
+            Config.setNestedValue("screenRecord.qualityPreset", "custom")
+        }
+    }
 
     function normalizeAudioMode(mode: string): string {
         switch (mode) {
@@ -134,13 +187,16 @@ Singleton {
             checkProcess.running = true
     }
 
-    // Idle poll: infrequent check for externally-started recordings
-    Timer {
-        id: idlePollTimer
-        interval: 5000
-        running: Config.ready && !root.isRecording
-        repeat: true
-        onTriggered: root.refreshStatus()
+    // The CLI writes recorder-status.json once GPU Screen Recorder runs and removes it when it ends: the folder says so,
+    // instead of a script every 5 s. The folder is made first, or a fresh install would watch nothing.
+    readonly property string statusDir: root.recorderStatusPath.slice(0, root.recorderStatusPath.lastIndexOf("/"))
+    property bool statusDirReady: false
+    Process { running: true; command: ["mkdir", "-p", root.statusDir]; onExited: root.statusDirReady = true }
+    FolderListModel {
+        folder: root.statusDirReady ? "file://" + root.statusDir : ""
+        nameFilters: ["recorder-status.json"]
+        showDirs: false
+        onCountChanged: root.refreshStatus()
     }
 
     // Active poll: 1s tick while recording (elapsed counter + stop detection)
@@ -189,7 +245,7 @@ Singleton {
 
     Process {
         id: storedConfigProcess
-        command: ["/usr/bin/cat", Config.filePath]
+        command: ["cat", Config.filePath]
         stdout: StdioCollector {
             id: storedConfigCollector
         }
@@ -204,7 +260,7 @@ Singleton {
 
     Process {
         id: metadataProcess
-        command: ["/usr/bin/cat", root.recorderStatusPath]
+        command: ["cat", root.recorderStatusPath]
         stdout: StdioCollector {
             id: metadataCollector
         }
@@ -233,7 +289,7 @@ Singleton {
 
     Process {
         id: checkProcess
-        command: ["/usr/bin/pgrep", "-xo", "wf-recorder"]
+        command: Directories.recorderPidsCommand
         stdout: StdioCollector {
             id: recorderPidCollector
         }

@@ -19,13 +19,20 @@ import qs.services
 Singleton {
     id: root
 
-    property int _consumers: 0
+    // Who holds it, not how many: across a reload the old holder's release reached the new instance and dropped the
+    // new holder's claim (ResourceUsage froze every reading that way).
+    property var _holders: []
+    property int _anonymousHolders: 0
+    readonly property int _consumers: root._holders.length + root._anonymousHolders
     property bool mangoHudInstalled: false
 
     property bool gameDetected: false
     property string gameName: ""
     property string gameAppId: ""
     property int gamePid: 0
+    property string _jayPidWindowId: ""
+    property int _jayPid: 0
+    property var _jayPidProbe: null
 
     property bool telemetryAvailable: false
     property real _mangoFps: -1
@@ -135,6 +142,151 @@ Singleton {
     readonly property string mangoHudLogDirectory:
         `${Directories.stateUserPath}/mangohud`
 
+    // Both gaming tools use the same config candidates, in read priority.
+    // Goverlay's bgmod can set MANGOHUD_CONFIGFILE only for its game, so its
+    // global file is also a candidate even when that variable is not in qs.
+    readonly property string _defaultMangoHudConfig: Directories.configPath + "/MangoHud/MangoHud.conf"
+    readonly property var _mangoHudPaths: [...new Set([
+        root._mangoHudPath(Quickshell.env("MANGOHUD_CONFIGFILE")),
+        root._defaultMangoHudConfig,
+        FileUtils.trimFileProtocol(Directories.genericData) + "/goverlay/gameconfig/global/MangoHud.conf"
+    ].filter(path => path.length > 0))]
+    property var _limiterHolders: []
+    property var _mangoHudViews: []
+    readonly property var _existingMangoHudViews: root._mangoHudPaths
+        .map(path => root._mangoHudViews.find(view => view.modelData === path))
+        .filter(view => view && view.readStatus === 0)
+    readonly property bool _mangoHudReady: root._mangoHudViews.length === root._mangoHudPaths.length
+        && root._mangoHudViews.every(view => view.readStatus >= 0)
+    readonly property int mangoHudLimit: root._existingMangoHudViews.length > 0
+        ? (root._parseMangoHudLimit(root._existingMangoHudViews[0].contents)?.values[0] ?? 0) : 0
+    property int mangoHudDraft: -1
+    property string mangoHudSaveState: ""
+    property int _mangoHudPending: 0
+    property int _mangoHudSavingValue: -1
+    property bool _mangoHudFailed: false
+    readonly property var mangoHudLogDirectories: [...new Set([root.mangoHudLogDirectory, Directories.homePath]
+        .concat(root._existingMangoHudViews.map(view => root._mangoHudOutputFolder(view.contents)))
+        .filter(path => path.startsWith("/")).map(path => path.replace(/\/+$/, "") || "/"))]
+    readonly property string _mangoHudLogKey: root.mangoHudLogDirectories.join("\n")
+    on_MangoHudLogKeyChanged: {
+        if (root._consumers > 0 && root.gamePid > 0) root._restartTelemetryMonitor()
+    }
+    on_MangoHudReadyChanged: {
+        if (root._mangoHudReady && root.mangoHudDraft >= 0) mangoHudWriteTimer.restart()
+    }
+
+    function _mangoHudPath(path: string): string {
+        const value = path.startsWith("~/") ? Directories.homePath + path.slice(1) : path
+        return value.startsWith("/") ? value.replace(/\/{2,}/g, "/") : ""
+    }
+    function _mangoHudOutputFolder(text: string): string {
+        const lines = text.split("\n")
+        for (let i = lines.length - 1; i >= 0; i--) {
+            const match = /^\s*output_folder\s*=\s*([^#]*)/.exec(lines[i])
+            if (match) return root._mangoHudPath(match[1].trim())
+        }
+        return ""
+    }
+
+    // Preserve the last uncommented cap list and every other config key.
+    function _parseMangoHudLimit(text: string): var {
+        const lines = text.split("\n")
+        for (let i = lines.length - 1; i >= 0; i--) {
+            const match = /^(\s*fps_limit\s*=\s*)([0-9, \t]*)(\s*(?:#.*)?\r?)$/.exec(lines[i])
+            if (!match) continue
+            const values = match[2].split(",").map(v => parseInt(v.trim())).filter(v => !isNaN(v))
+            return { index: i, values: values.length > 0 ? values : [0], prefix: match[1], suffix: match[3] }
+        }
+        return null
+    }
+    function _composeMangoHudLimit(text: string, value: int): string {
+        const found = root._parseMangoHudLimit(text)
+        if (!found) return text + (text.length === 0 || text.endsWith("\n") ? "" : "\n") + "fps_limit=" + value + "\n"
+        const old = found.values
+        const list = old.includes(value) ? [value].concat(old.filter(v => v !== value)) : [value].concat(old.slice(1))
+        const lines = text.split("\n")
+        lines[found.index] = found.prefix + list.join(",") + found.suffix
+        return lines.join("\n")
+    }
+
+    function holdMangoHudLimiter(holder: var, active: bool): void {
+        if (active && !root._limiterHolders.includes(holder)) root._limiterHolders = root._limiterHolders.concat([holder])
+        else if (!active) root._limiterHolders = root._limiterHolders.filter(other => other !== holder)
+    }
+    function setMangoHudLimit(value: int): void {
+        root.mangoHudDraft = Math.max(0, Math.min(1000, value))
+        root.mangoHudSaveState = "saving"
+        mangoHudWriteTimer.restart()
+    }
+    function _writeMangoHudLimit(): void {
+        if (!root._mangoHudReady || root._mangoHudPending > 0 || root.mangoHudDraft < 0) return
+        const targets = root._existingMangoHudViews.length > 0 ? root._existingMangoHudViews
+            : root._mangoHudViews.filter(view => view.modelData === root._defaultMangoHudConfig && view.readStatus === FileViewError.FileNotFound)
+        root._mangoHudFailed = root._mangoHudViews.some(view => view.readStatus !== 0 && view.readStatus !== FileViewError.FileNotFound)
+        root._mangoHudSavingValue = root.mangoHudDraft
+        root._mangoHudPending = targets.length
+        if (targets.length === 0) {
+            root.mangoHudSaveState = "failed"
+            root.mangoHudDraft = -1
+            return
+        }
+        for (const view of targets) {
+            view.pendingText = root._composeMangoHudLimit(view.contents, root._mangoHudSavingValue)
+            view.writing = true
+            view.setText(view.pendingText)
+        }
+    }
+    function _mangoHudSaved(ok: bool): void {
+        if (!ok) root._mangoHudFailed = true
+        if (--root._mangoHudPending > 0) return
+        if (root.mangoHudDraft !== root._mangoHudSavingValue) {
+            mangoHudWriteTimer.restart()
+            return
+        }
+        root.mangoHudDraft = -1
+        root.mangoHudSaveState = root._mangoHudFailed ? "failed" : "saved"
+        mangoHudSavedTimer.restart()
+    }
+
+    Timer { id: mangoHudWriteTimer; interval: 280; onTriggered: root._writeMangoHudLimit() }
+    Timer {
+        id: mangoHudSavedTimer
+        interval: 1600
+        onTriggered: if (root.mangoHudSaveState === "saved") root.mangoHudSaveState = ""
+    }
+    Instantiator {
+        model: root._consumers > 0 || root._limiterHolders.length > 0 || root.mangoHudDraft >= 0 || root._mangoHudPending > 0
+            ? root._mangoHudPaths : []
+        onObjectAdded: (index, object) => root._mangoHudViews = root._mangoHudViews.concat([object])
+        onObjectRemoved: (index, object) => root._mangoHudViews = root._mangoHudViews.filter(view => view !== object)
+        delegate: FileView {
+            id: mangoHudFile
+            required property string modelData
+            property string contents: ""
+            property int readStatus: -1
+            property bool writing: false
+            property string pendingText: ""
+            path: modelData
+            printErrors: false
+            watchChanges: readStatus === 0
+            onFileChanged: if (!writing) reload()
+            onLoaded: { contents = text(); readStatus = 0 }
+            onLoadFailed: error => { contents = ""; readStatus = error }
+            onSaved: {
+                contents = pendingText
+                readStatus = 0
+                writing = false
+                root._mangoHudSaved(true)
+            }
+            onSaveFailed: error => {
+                writing = false
+                console.warn("[Overlay FPS] Could not write", modelData, error)
+                root._mangoHudSaved(false)
+            }
+        }
+    }
+
     readonly property real averageFps: {
         if (root.fpsHistory.length === 0) return -1
         let total = 0
@@ -186,8 +338,7 @@ Singleton {
         if (root.telemetryAvailable) return "live"
         return root.mangoHudInstalled ? "logging-not-configured" : "mangohud-missing"
     }
-    readonly property string monitorScript: FileUtils.trimFileProtocol(
-        `${Directories.scriptPath}/game-performance-monitor.py`)
+    readonly property string monitorCommand: Quickshell.shellPath("scripts/lib/accel-run")
 
     function _validMetric(value: real): bool {
         return value >= 0 && isFinite(value)
@@ -198,19 +349,29 @@ Singleton {
             ? system : mango
     }
 
-    function acquire(): void {
-        root._consumers++
-        if (root._consumers !== 1) return
+    function acquire(holder: var): void {
+        const before = root._consumers
+        if (!holder) root._anonymousHolders++
+        else if (!root._holders.includes(holder)) root._holders = root._holders.concat([holder])
+        if (before !== 0 || root._consumers !== 1) return
         if (!rigInfoProcess.running) rigInfoProcess.running = true
         if (!root.mangoHudInstalled && !mangoHudProbe.running)
             mangoHudProbe.running = true
+        if (CompositorService.isJay) CompositorService.setJayGeometryConsumer("performance", true)
         root._refreshTarget()
     }
 
-    function release(): void {
-        if (root._consumers <= 0) return
-        root._consumers--
-        if (root._consumers !== 0) return
+    function release(holder: var): void {
+        const before = root._consumers
+        if (!holder) root._anonymousHolders = Math.max(0, root._anonymousHolders - 1)
+        else root._holders = root._holders.filter(other => other !== holder)
+        if (before === 0 || root._consumers !== 0) return
+        if (CompositorService.isJay) CompositorService.setJayGeometryConsumer("performance", false)
+        root._jayPidProbe = null
+        jayXClients.running = false
+        jayXWindow.running = false
+        root._jayPidWindowId = ""
+        root._jayPid = 0
         if (telemetryProcess.running) telemetryProcess.running = false
         telemetryRestartTimer.stop()
         root._resetTelemetry()
@@ -225,6 +386,7 @@ Singleton {
     }
 
     function _focusedWindow(): var {
+        if (CompositorService.isJay) return CompositorService.jayActiveWindow
         if (CompositorService.isNiri) {
             const windows = NiriService.windows
             if (!Array.isArray(windows)) return null
@@ -241,15 +403,6 @@ Singleton {
                 ? null : windows.find(window => window.id === previousId) ?? null
         }
 
-        if (CompositorService.isHyprland) {
-            const windows = HyprlandData.windowList
-            if (Array.isArray(windows)) {
-                const focused = windows.find(window =>
-                    window.focusHistoryID === 0 || window.focused === true)
-                if (focused) return focused
-            }
-        }
-
         return ToplevelManager.activeToplevel
     }
 
@@ -257,13 +410,11 @@ Singleton {
         const previous = root._lastGameWindow
         if (!previous) return null
 
+        if (CompositorService.isJay) return CompositorService.jayWindows.find(window => window.id === previous.id && window.visible) ?? null
+
         if (CompositorService.isNiri && Array.isArray(NiriService.windows)) {
             const id = previous?.id
             return NiriService.windows.find(window => window.id === id) ?? null
-        }
-        if (CompositorService.isHyprland && Array.isArray(HyprlandData.windowList)) {
-            const address = String(previous?.address ?? "")
-            return HyprlandData.windowList.find(window => window.address === address) ?? null
         }
         return previous
     }
@@ -273,7 +424,7 @@ Singleton {
             ?? window?.class ?? window?.initialClass ?? "").toLowerCase()
         const title = String(window?.title ?? window?.initialTitle ?? "").toLowerCase()
         const identity = `${appId} ${title}`
-        return /(steam_app_|steam_proton|proton|wine|lutris|heroic|gamescope|godot|unity|unreal|minecraft|counter[- ]strike|overwatch|warframe|dirt|rally)/.test(identity)
+        return /(steam_app_|steam_proton|proton|wine|lutris|heroic|gamescope|godot|unity|unreal|minecraft|counter[- ]strike|dota\s?2|overwatch|warframe|dirt|rally)/.test(identity)
     }
 
     function _allowsDirectoryTitleMatch(window: var): bool {
@@ -288,13 +439,15 @@ Singleton {
     }
 
     function _windowPid(window: var): int {
+        if (CompositorService.isJay && window?.xwayland && !window.pid)
+            return root._jayPidWindowId === window.id ? root._jayPid : 0
         return Number(window?.pid ?? 0)
     }
 
     function _windowTargetKey(window: var, appId: string, pid: int): string {
         const niriId = window?.id
         if (niriId !== undefined && niriId !== null)
-            return `niri:${niriId}`
+            return `${CompositorService.isJay ? "jay" : "niri"}:${niriId}`
 
         const hyprlandAddress = String(window?.address ?? "").trim()
         if (hyprlandAddress.length > 0)
@@ -331,7 +484,8 @@ Singleton {
 
         const focusedWindow = root._focusedWindow()
         const window = GlobalStates.overlayOpen && !focusedWindow
-            ? root._preservedWindow() : focusedWindow
+            ? (root._preservedWindow() ?? (CompositorService.isJay ? CompositorService.activeWindowOnOutput(GlobalStates.focusedScreen?.name ?? "") : null)) : focusedWindow
+        if (CompositorService.isJay) root._resolveJayPid(window)
         const appId = root._windowAppId(window)
         const pid = root._windowPid(window)
         const hasCandidate = !!window && pid > 0
@@ -348,6 +502,13 @@ Singleton {
             root._resetTelemetry()
             if (telemetryProcess.running) telemetryProcess.running = false
             telemetryRestartTimer.stop()
+            if (CompositorService.isJay && window) {
+                root._lastGameWindow = window
+                root.gameDetected = root._isLikelyGame(window)
+                root.gameName = root._displayName(window, appId)
+                root.gameAppId = appId
+                root.gameResolution = root._windowResolution(window)
+            }
             return
         }
 
@@ -377,6 +538,69 @@ Singleton {
 
         if (!telemetryProcess.running && !telemetryRestartTimer.running)
             telemetryProcess.running = true
+    }
+
+    function _resolveJayPid(window: var): void {
+        if (!window || !window.xwayland || window.pid || !Quickshell.env("DISPLAY")) return
+        if (root._jayPidWindowId === window.id || root._jayPidProbe) return
+        root._jayPidWindowId = window.id
+        root._jayPid = 0
+        if (!window.xClass || !window.title) return
+        root._jayPidProbe = { window: window, ids: [], matches: [] }
+        jayXClients.running = true
+    }
+
+    function _nextJayXWindow(): void {
+        const job = root._jayPidProbe
+        if (!job || root._consumers === 0) return
+        if (job.ids.length > 0) {
+            const id = job.ids.shift()
+            jayXWindow.command = ["xprop", "-notype", "-id", id, "_NET_WM_PID", "WM_CLASS", "_NET_WM_NAME", "WM_NAME"]
+            jayXWindow.running = true
+            return
+        }
+        root._jayPidProbe = null
+        const pids = [...new Set(job.matches)]
+        if (pids.length === 1 && root._jayPidWindowId === job.window.id) root._jayPid = pids[0]
+        root._refreshTarget()
+    }
+
+    function _jayXWindowPid(info: string, window: var): int {
+        const classes = info.match(/^WM_CLASS\s*=\s*("(?:[^"\\]|\\.)*"),\s*("(?:[^"\\]|\\.)*")\s*$/m)
+        const title = info.match(/^_NET_WM_NAME\s*=\s*("(?:[^"\\]|\\.)*")\s*$/m) ?? info.match(/^WM_NAME\s*=\s*("(?:[^"\\]|\\.)*")\s*$/m)
+        const pid = Number(info.match(/^_NET_WM_PID\s*=\s*(\d+)\s*$/m)?.[1] ?? 0)
+        if (!classes || !title || !Number.isInteger(pid) || pid <= 0 || pid > 2147483647) return 0
+        try {
+            return JSON.parse(classes[2]) === window.xClass && (!window.xInstance || JSON.parse(classes[1]) === window.xInstance)
+                && JSON.parse(title[1]) === window.title ? pid : 0
+        } catch (e) { return 0 }
+    }
+
+    Process {
+        id: jayXClients
+        command: ["xprop", "-notype", "-root", "_NET_CLIENT_LIST"]
+        environment: ({ LC_ALL: "C" })
+        stdout: StdioCollector { id: jayXClientOutput }
+        onExited: code => {
+            if (!root._jayPidProbe) return
+            root._jayPidProbe.ids = code === 0 ? [...new Set(jayXClientOutput.text.match(/0x[0-9a-f]+/gi) ?? [])] : []
+            root._nextJayXWindow()
+        }
+    }
+
+    Process {
+        id: jayXWindow
+        environment: ({ LC_ALL: "C" })
+        stdout: StdioCollector { id: jayXWindowOutput }
+        onExited: code => {
+            const job = root._jayPidProbe
+            if (!job) return
+            if (code === 0) {
+                const pid = root._jayXWindowPid(jayXWindowOutput.text, job.window)
+                if (pid > 0) job.matches.push(pid)
+            }
+            root._nextJayXWindow()
+        }
     }
 
     function _restartTelemetryMonitor(): void {
@@ -556,18 +780,16 @@ Singleton {
     }
 
     Connections {
-        target: CompositorService.isHyprland ? HyprlandData : null
-        enabled: root._consumers > 0 && CompositorService.isHyprland
-
-        function onWindowListChanged(): void { root._refreshTarget() }
-    }
-
-    Connections {
         target: ToplevelManager
-        enabled: root._consumers > 0 && !CompositorService.isNiri
-            && !CompositorService.isHyprland
+        enabled: root._consumers > 0 && !CompositorService.isNiri && !CompositorService.isJay
 
         function onActiveToplevelChanged(): void { root._refreshTarget() }
+    }
+    Connections {
+        target: CompositorService
+        enabled: root._consumers > 0 && CompositorService.isJay
+        function onJayActiveWindowChanged(): void { root._refreshTarget() }
+        function onJayWindowsChanged(): void { root._refreshTarget() }
     }
 
     Connections {
@@ -579,7 +801,7 @@ Singleton {
 
     Process {
         id: rigInfoProcess
-        command: ["/usr/bin/bash", "-c", `
+        command: ["bash", "-c", `
             cpu_model=$(awk -F: '/^model name/{gsub(/^[[:space:]]+/, "", $2); print $2; exit}' /proc/cpuinfo)
             cpu_cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '0')
             ram_kb=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo)
@@ -605,7 +827,7 @@ Singleton {
 
     Process {
         id: mangoHudProbe
-        command: ["/usr/bin/bash", "-c", "command -v mangohud >/dev/null 2>&1"]
+        command: ["bash", "-c", "command -v mangohud >/dev/null 2>&1"]
         running: false
         onExited: (exitCode, exitStatus) => root.mangoHudInstalled = exitCode === 0
     }
@@ -614,16 +836,15 @@ Singleton {
         id: telemetryProcess
         command: {
             const result = [
-                "/usr/bin/python3", root.monitorScript,
+                root.monitorCommand, "game-performance-monitor",
                 "--pid", String(root.gamePid),
                 "--target-key", root._gameTargetKey,
                 "--target-app-id", root.gameAppId,
                 "--target-name", root.gameName,
                 "--watch",
-                "--interval-ms", "500",
-                "--log-dir", root.mangoHudLogDirectory,
-                "--log-dir", Directories.homePath
+                "--interval-ms", "500"
             ]
+            for (const directory of root.mangoHudLogDirectories) result.push("--log-dir", directory)
             result.push("--allow-directory-fallback")
             if (root._allowDirectoryTitleMatch)
                 result.push("--allow-title-match")

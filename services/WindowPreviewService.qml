@@ -28,7 +28,19 @@ Singleton {
 
     readonly property string previewDir: FileUtils.trimFileProtocol(Directories.genericCache) + "/inir/window-previews"
     readonly property string sessionMarkerPath: previewDir + "/.niri-session"
-    readonly property string sessionKey: NiriService.socketPath ?? ""
+    // Niri's window ids live as long as its session; Umbriel's, Rin's and Hyprland's are strings NiriService numbers per
+    // shell run, so there a preview file belongs to this run only.
+    readonly property string sessionKey: (NiriService.socketPath ?? "") + (CompositorService.toplevelIds ? "#" + root._runStamp : "")
+    readonly property string _runStamp: String(Date.now())
+
+    // The capture command for these window numbers: Niri's screenshot-window, or grim on foreign-toplevel ids.
+    function _captureCommand(ids: var, all: bool): var {
+        if (CompositorService.toplevelIds)
+            return [Directories.inir, "__window-capture", "foreign", root.previewDir]
+                .concat(ids.map(id => id + "=" + (NiriService.umbrielWindowKey(id) ?? "")))
+        const cmd = [Directories.inir, "__window-capture", "niri", root.previewDir]
+        return all ? cmd.concat(["--all"]) : cmd.concat(ids.map(id => id.toString()))
+    }
     
     // Map of windowId -> { path, timestamp }
     property var previewCache: ({})
@@ -90,7 +102,7 @@ Singleton {
     }
 
     function _resumeRequestedCapture(): void {
-        if (!captureRequestedWhileInitializing)
+        if (!NiriService.modelReady || !captureRequestedWhileInitializing)
             return
         captureRequestedWhileInitializing = false
         captureDebounceTimer.restart()
@@ -164,13 +176,13 @@ Singleton {
     
     Process {
         id: ensureDirProcess
-        command: ["/usr/bin/mkdir", "-p", root.previewDir]
+        command: ["mkdir", "-p", root.previewDir]
         onExited: sessionReadProcess.running = true
     }
 
     Process {
         id: sessionReadProcess
-        command: ["/usr/bin/cat", root.sessionMarkerPath]
+        command: ["cat", root.sessionMarkerPath]
         stdout: StdioCollector { id: sessionReadOutput }
         onExited: exitCode => {
             if (!root.initialized || root.sessionReady) return
@@ -193,7 +205,7 @@ Singleton {
     Process {
         id: sessionResetProcess
         command: [
-            "/usr/bin/find", root.previewDir,
+            "find", root.previewDir,
             "-maxdepth", "1", "-type", "f",
             "-name", "window-*.png", "-delete"
         ]
@@ -211,7 +223,7 @@ Singleton {
     Process {
         id: scanProcess
         command: [
-            "/usr/bin/find", root.previewDir,
+            "find", root.previewDir,
             "-maxdepth", "1", "-type", "f",
             "-name", "window-*.png",
             "-printf", "%f\\t%T@\\n"
@@ -244,6 +256,7 @@ Singleton {
     
     // Remove previews for windows that no longer exist
     function cleanupOrphans(): void {
+        if (!NiriService.modelReady) return
         const windows = NiriService.windows ?? []
         const windowIds = new Set(windows.map(w => w.id))
         
@@ -263,7 +276,7 @@ Singleton {
             dirtyWindowIds = Object.assign({}, dirtyWindowIds)
             
             // Delete files
-            const cmd = ["/usr/bin/rm", "-f"]
+            const cmd = ["rm", "-f"]
             for (const id of toDelete) {
                 cmd.push(root.previewDir + "/window-" + id + ".png")
             }
@@ -276,6 +289,7 @@ Singleton {
     
     // Called when TaskView/dock preview opens - debounced to coalesce rapid hover events
     function captureForTaskView(windowIds = null, maxAgeMs = previewValidityMs): void {
+        if (!NiriService.modelReady) return
         root._queueWindowIds(windowIds, maxAgeMs)
         if (!initialized) initialize()
 
@@ -301,7 +315,7 @@ Singleton {
 
     // Internal: actual capture logic, called after debounce
     function _doCapture(): void {
-        if (capturing) return
+        if (!NiriService.modelReady || capturing) return
         
         const allWindows = NiriService.windows ?? []
         const requestedIds = new Set(root.requestedWindowIds)
@@ -339,22 +353,16 @@ Singleton {
         initialCapturesDone = true
         Cliphist.suppressRefresh = true
         
-        // Build command with IDs
-        const cmd = ShellExec.supportsFish()
-            ? ["/usr/bin/fish", Quickshell.shellPath("scripts/capture-windows.fish")]
-            : ["/usr/bin/bash", Quickshell.shellPath("scripts/capture-windows.sh")]
-        for (const id of idsToCapture) {
-            cmd.push(id.toString())
-        }
-        
+        captureProcess.discardResult = false
+        captureProcess.capturedIds = []
         captureProcess.idsToCapture = idsToCapture
-        captureProcess.command = cmd
+        captureProcess.command = root._captureCommand(idsToCapture, false)
         captureProcess.running = true
     }
     
     // Capture ALL windows (force refresh)
     function captureAllWindows(): void {
-        if (capturing) return
+        if (!NiriService.modelReady || capturing) return
 
         if (!initialized) initialize()
         
@@ -367,19 +375,30 @@ Singleton {
         Cliphist.suppressRefresh = true
         
         const ids = windows.map(w => w.id)
+        captureProcess.discardResult = false
+        captureProcess.capturedIds = []
         captureProcess.idsToCapture = ids
-        captureProcess.command = ShellExec.supportsFish()
-            ? ["/usr/bin/fish", Quickshell.shellPath("scripts/capture-windows.fish"), "--all"]
-            : ["/usr/bin/bash", Quickshell.shellPath("scripts/capture-windows.sh"), "--all"]
+        captureProcess.command = root._captureCommand(ids, true)
         captureProcess.running = true
     }
     
     Process {
         id: captureProcess
         property var idsToCapture: []
+        property var capturedIds: []
+        property bool discardResult: false
 
         stdout: SplitParser {
-            onRead: (line) => _log("[WindowPreviewService:capture]", line)
+            onRead: line => {
+                const match = line.trim().match(/^captured (\d+)$/)
+                if (match) {
+                    const id = Number(match[1])
+                    if (captureProcess.idsToCapture.includes(id) && !captureProcess.capturedIds.includes(id))
+                        captureProcess.capturedIds.push(id)
+                } else {
+                    root._log("[WindowPreviewService:capture]", line)
+                }
+            }
         }
         stderr: SplitParser {
             onRead: (line) => _log("[WindowPreviewService:capture][err]", line)
@@ -392,9 +411,11 @@ Singleton {
 
             if (exitCode !== 0) {
                 console.log("[WindowPreviewService] capture process failed", exitCode, exitStatus)
-            } else {
+            } else if (!discardResult && NiriService.modelReady) {
                 const timestamp = Date.now()
-                for (const id of idsToCapture) {
+                const currentIds = new Set((NiriService.windows ?? []).map(window => window.id))
+                for (const id of capturedIds) {
+                    if (!currentIds.has(id)) continue
                     const path = root.previewDir + "/window-" + id + ".png"
                     root.previewCache[id] = {
                         path: path,
@@ -408,6 +429,7 @@ Singleton {
             }
             
             idsToCapture = []
+            capturedIds = []
             // The capture script has already removed only its own entries and
             // conditionally restored the clipboard before returning.
             Cliphist.suppressRefresh = false
@@ -423,8 +445,23 @@ Singleton {
         target: NiriService
         enabled: root.initialized  // Skip event processing until initialized
         
+        function onModelReadyChanged(): void {
+            if (NiriService.modelReady) {
+                cleanupTimer.restart()
+                root._resumeRequestedCapture()
+                return
+            }
+            captureDebounceTimer.stop()
+            cleanupTimer.stop()
+            root._clearCaptureRequest()
+            root.captureRequestedWhileInitializing = false
+            // Let an in-flight screenshot finish its clipboard restoration,
+            // but never publish its result into the recovered model.
+            captureProcess.discardResult = true
+        }
+
         function onWindowsChanged(): void {
-            cleanupTimer.restart()
+            if (NiriService.modelReady) cleanupTimer.restart()
         }
 
 
@@ -462,7 +499,7 @@ Singleton {
     }
     
     function clearPreviews(): void {
-        Quickshell.execDetached(["/usr/bin/rm", "-rf", previewDir])
+        Quickshell.execDetached(["rm", "-rf", previewDir])
         previewCache = {}
     }
 }

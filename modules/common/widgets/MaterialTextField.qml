@@ -1,6 +1,7 @@
 import qs.modules.common
 import qs.modules.common.widgets
 import QtQuick
+import QtQuick.Controls as QQC
 import QtQuick.Controls.Material
 import QtQuick.Controls
 
@@ -9,7 +10,10 @@ import QtQuick.Controls
  * https://m3.material.io/components/text-fields/overview
  */
 TextField {
+    cursorDelegate: TextCursor {}
     id: root
+    QQC.ContextMenu.menu: null
+    QQC.ContextMenu.onRequested: position => TextEditMenu.open(root, position)
     Material.theme: Material.System
     Material.accent: Appearance.regaliaEverywhere ? "transparent" : Appearance.colors.colPrimary
     Material.primary: Appearance.colors.colPrimary
@@ -17,6 +21,27 @@ TextField {
     Material.foreground: Appearance.regaliaEverywhere ? Appearance.regalia.onColor : Appearance.colors.colOnSurface
     Material.containerStyle: Appearance.regaliaEverywhere ? Material.Filled : Material.Outlined
     renderType: Text.QtRendering
+
+    // The option it edits: while it differs from the factory text, a mark at its end puts it back.
+    property var setting: ""
+    readonly property SettingDefault factoryState: SettingDefault {
+        setting: root.setting
+        describe: value => typeof value === "string" && value.length < 48 ? value : ""
+    }
+    Binding {
+        target: root
+        property: "rightPadding"
+        value: resetMark.width + 16
+        when: resetMark.shown
+    }
+    SettingResetMark {
+        id: resetMark
+        z: 2
+        anchors.right: parent.right
+        anchors.rightMargin: 8
+        anchors.verticalCenter: parent.verticalCenter
+        states: [root.factoryState]
+    }
 
     // Settings search integration
     property bool enableSettingsSearch: true

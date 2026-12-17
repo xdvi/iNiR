@@ -5,19 +5,23 @@ pragma ComponentBehavior: Bound
 
 import Quickshell
 import Quickshell.Io
+import Quickshell.Networking as NativeNetwork
 import QtQuick
 import qs.modules.common.functions
 import qs.services
 import qs.services.network
 
 /**
- * Network service with nmcli.
+ * Native NetworkManager link state; nmcli remains the compatibility path and
+ * handles interactive Wi-Fi operations.
  */
 Singleton {
     id: root
 
     property bool wifi: true
     property bool ethernet: false
+    // A Wi-Fi adapter is there, its radio on or off.
+    property bool wifiDevice: true
 
     property bool wifiEnabled: false
     property bool wifiScanning: false
@@ -93,12 +97,43 @@ Singleton {
         rescanProcess.running = true;
     }
 
-    function connectToWifiNetwork(accessPoint: WifiAccessPoint): void {
-        accessPoint.askingPassword = false;
-        root.wifiConnectTarget = accessPoint;
-        // We use this instead of `nmcli connection up SSID` because this also creates a connection profile
-        connectProc.exec(["nmcli", "dev", "wifi", "connect", accessPoint.ssid])
+    // NetworkManager groups compatible profiles by SSID. A profile's display
+    // name can differ from it and a second band can have the stronger AP.
+    function _wifiProfile(ssid: string): string {
+        let uuid = ""
+        let newest = -1
+        for (const device of NativeNetwork.Networking.devices.values) {
+            if (device.type !== NativeNetwork.DeviceType.Wifi) continue
+            for (const network of device.networks.values) {
+                if (network.name !== ssid) continue
+                for (const profile of network.nmSettings) {
+                    if (!profile?.uuid) continue
+                    const stamp = Number(profile.read()?.connection?.timestamp ?? 0)
+                    if (stamp > newest) {
+                        uuid = profile.uuid
+                        newest = stamp
+                    }
+                }
+            }
+        }
+        return uuid
+    }
 
+    function connectToWifiNetwork(accessPoint: WifiAccessPoint): void {
+        if (!accessPoint || connectProc.running) return
+        accessPoint.profileUuid = root._wifiProfile(accessPoint.ssid)
+        root._activate(accessPoint, "")
+    }
+
+    function _activate(accessPoint: WifiAccessPoint, password: string): void {
+        const uuid = accessPoint.profileUuid
+        const args = uuid ? ["connection", "up", "uuid", uuid] : ["device", "wifi", "connect", accessPoint.ssid]
+        accessPoint.askingPassword = false
+        root.wifiConnectTarget = accessPoint
+        connectProc.needsSecret = false
+        connectProc.stdinEnabled = password.length > 0
+        connectProc.input = password
+        connectProc.exec(["nmcli", ...(password ? ["--ask"] : []), ...args])
     }
 
     function disconnectWifiNetwork(): void {
@@ -141,14 +176,8 @@ Singleton {
     }
 
     function changePassword(network: WifiAccessPoint, password: string, username = ""): void {
-        // TODO: enterprise wifi with username
-        network.askingPassword = false;
-        // changePasswordProc.onExited re-runs connectProc, whose own onExited has
-        // already nulled the target — restore it so the retry can report back.
-        root.wifiConnectTarget = network;
-        changePasswordProc.exec({
-            "command": ["nmcli", "connection", "modify", network.ssid, "wifi-sec.psk", password]
-        })
+        if (!network || connectProc.running || !password || /[\r\n]/.test(password)) return
+        root._activate(network, password)
     }
 
     Process {
@@ -163,30 +192,33 @@ Singleton {
 
     Process {
         id: connectProc
+        property bool needsSecret: false
+        property string input: ""
         environment: ({
             LANG: "C",
             LC_ALL: "C"
         })
-        stdout: SplitParser {
-            onRead: line => {
-                // print(line)
-                getNetworks.running = true
-            }
+        // Supply a retry through nmcli's prompt, never in argv or by editing
+        // a possibly unrelated profile that happens to share this name.
+        onStarted: {
+            if (!input) return
+            write(input + "\n")
+            input = ""
+            stdinEnabled = false
         }
         stderr: SplitParser {
             onRead: line => {
-                // print("err:", line)
-                if (line.includes("Secrets were required") && root.wifiConnectTarget) {
-                    root.wifiConnectTarget.askingPassword = true
-                }
+                if (/secrets were required|no secrets|password .*not given|psk: property is missing/i.test(line))
+                    connectProc.needsSecret = true
             }
         }
         onExited: (exitCode, exitStatus) => {
-            // Guarded: this handler nulls the target, and changePasswordProc re-runs
-            // connectProc, so a password retry lands here a second time.
-            if (!root.wifiConnectTarget) return;
-            root.wifiConnectTarget.askingPassword = (exitCode !== 0)
+            input = ""
+            const target = root.wifiConnectTarget
             root.wifiConnectTarget = null
+            if (exitCode === 0) root.refreshActiveNetworkDetails()
+            else if (target && target.isSecure && needsSecret) target.askingPassword = true
+            else if (target) Quickshell.execDetached(["notify-send", "-a", "iNiR", Translation.tr("Wi-Fi"), Translation.tr("Not connected")])
         }
     }
 
@@ -194,14 +226,6 @@ Singleton {
         id: disconnectProc
         stdout: SplitParser {
             onRead: getNetworks.running = true
-        }
-    }
-
-    Process {
-        id: changePasswordProc
-        onExited: { // Re-attempt connection after changing password
-            connectProc.running = false
-            connectProc.running = true
         }
     }
 
@@ -248,46 +272,80 @@ Singleton {
 
     signal networkChanged()
 
+    readonly property bool _nativeStatus: SystemInfo.runtimeHas(["network-link-state"])
+        && typeof NativeNetwork.Networking.linkState?.ethernet === "boolean"
+
+    on_NativeStatusChanged: {
+        if (root._destroying) return
+        subscriber.running = !root._nativeStatus
+        root.update()
+    }
+
+    function _applyNativeLink(): void {
+        if (root._destroying || !root._nativeStatus || root.simulatedLink.length > 0) return
+        const state = NativeNetwork.Networking.linkState
+        root.ethernet = state.ethernet
+        root.wifi = state.wifi
+        root.wifiDevice = state.wifiDevice
+        root.wifiEnabled = state.wifiEnabled
+        root.wifiStatus = state.wifiStatus
+        root.connectivity = state.connectivity
+        root.networkName = state.name
+        if (Number.isFinite(state.strength)) root.networkStrength = state.strength
+        else if (state.wifiStatus === "connected" || state.wifiStatus === "limited") updateNetworkStrength.running = true
+        else root.networkStrength = 0
+    }
+
+    Connections {
+        target: root._nativeStatus ? NativeNetwork.Networking : null
+        ignoreUnknownSignals: true
+        function onLinkStateChanged() { root._applyNativeLink() }
+        function onConnectionsChanged() { root.update() }
+    }
+
     // Actual update logic
     function _doUpdate() {
         if (root.simulatedLink.length > 0)
             return;
+        if (root._nativeStatus) {
+            root._applyNativeLink()
+            root.networkChanged()
+            return
+        }
         root.networkChanged();
         updateConnectionType.startCheck();
         wifiStatusProcess.running = true
-        updateNetworkName.running = true;
         updateNetworkStrength.running = true;
     }
 
     property bool _destroying: false
 
     Component.onCompleted: {
-        // Kill any orphaned nmcli monitor processes from previous shell instances,
-        // then start the fresh subscriber once cleanup finishes.
-        _cleanupStale.running = true;
-        // Prime initial state once; subsequent updates come from nmcli monitor.
+        if (!root._nativeStatus) subscriber.running = true
+        // Prime initial state even when NetworkManager is unavailable.
         Qt.callLater(() => root.update())
     }
 
     Component.onDestruction: {
-        root._destroying = true;
-        _scanPoll.stop();
-        subscriber.running = false;
+        root._destroying = true
+        _scanPoll.stop()
+        monitorRetry.stop()
+        subscriber.running = false
     }
 
-    Process {
-        id: _cleanupStale
-        command: ["pkill", "-f", "nmcli monitor"]
-        running: false
-        onExited: subscriber.running = true
+    // A missing or restarting NetworkManager must not cause a tight spawn loop.
+    Timer {
+        id: monitorRetry
+        interval: 1500
+        onTriggered: if (!root._destroying && !root._nativeStatus) subscriber.running = true
     }
 
     Process {
         id: subscriber
         running: false
-        command: ["nmcli", "monitor"]
-        // Auto-restart if the monitor process dies (can happen after lockscreen/suspend)
-        onRunningChanged: if (!running && !root._destroying) running = true
+        command: ShellExec.parentBoundArgs(["nmcli", "monitor"])
+        onStarted: root.update()
+        onRunningChanged: if (!running && !root._destroying && !root._nativeStatus) monitorRetry.restart()
         stdout: SplitParser {
             onRead: root.update()
         }
@@ -303,7 +361,7 @@ Singleton {
             LANG: "C",
             LC_ALL: "C"
         })
-        command: ["sh", "-c", "nmcli -t -f TYPE,STATE d status && nmcli -t -f CONNECTIVITY g"]
+        command: ["sh", "-c", "nmcli -t -f TYPE,STATE d status && nmcli -t -f CONNECTIVITY g; busctl --system get-property org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager PrimaryConnectionType 2>/dev/null || echo unknown"]
         running: false
         function startCheck() {
             buffer = "";
@@ -315,9 +373,10 @@ Singleton {
             }
         }
         onExited: (exitCode, exitStatus) => {
-            if (root.simulatedLink.length > 0)
+            if (root._nativeStatus || root.simulatedLink.length > 0)
                 return;
             const lines = updateConnectionType.buffer.trim().split('\n');
+            const primary = (lines.pop() ?? "").split('"')[1] ?? ""
             const connectivity = (lines.pop() ?? "").trim()
             let hasEthernet = false;
             let hasWifi = false;
@@ -348,11 +407,12 @@ Singleton {
             });
             root.connectivity = ["full", "limited", "portal", "none"].includes(connectivity) ? connectivity : "unknown";
             root.wifiStatus = wifiStatus;
-            root.ethernet = hasEthernet;
+            root.ethernet = hasEthernet && primary !== "802-11-wireless";
+            updateNetworkName.primary = primary
+            updateNetworkName.running = true
             root.wifi = hasWifi;
-            // updateNetworkStrength's awk prints nothing when no AP is in use, so
-            // its SplitParser never fires and networkStrength would keep the value
-            // from the last connected AP. Clear it here instead.
+            root.wifiDevice = lines.some(line => line.startsWith("wifi:"));
+            // No active AP means no signal line. Clear the last reading here.
             if (wifiStatus !== "connected" && wifiStatus !== "limited")
                 root.networkStrength = 0;
         }
@@ -360,6 +420,7 @@ Singleton {
 
     Process {
         id: updateNetworkName
+        property string primary
         command: ["nmcli", "-t", "-f", "NAME,TYPE", "c", "show", "--active"]
         running: false
         stdout: StdioCollector {
@@ -376,10 +437,13 @@ Singleton {
                     if (parts.length < 2) continue;
                     const name = parts[0];
                     const type = parts[parts.length - 1];
-                    if (carriers.includes(type)) { carrier = name; break; }
+                    if (carriers.includes(type)) {
+                        if (type === updateNetworkName.primary) { carrier = name; break; }
+                        if (!carrier) carrier = name
+                    }
                     if (fallback.length === 0 && !skipped.includes(type)) fallback = name;
                 }
-                if (root.simulatedLink.length === 0)
+                if (!root._nativeStatus && root.simulatedLink.length === 0)
                     root.networkName = carrier || fallback;
             }
         }
@@ -388,11 +452,12 @@ Singleton {
     Process {
         id: updateNetworkStrength
         running: false
-        command: ["sh", "-c", "nmcli -f IN-USE,SIGNAL,SSID device wifi | awk '/^\\*/{if (NR!=1) {print $2}}'"]
+        environment: ({ LC_ALL: "C" })
+        command: ["nmcli", "-t", "-f", "ACTIVE,SIGNAL", "device", "wifi", "list", "--rescan", "no"]
         stdout: SplitParser {
             onRead: data => {
-                if (root.simulatedLink.length === 0)
-                    root.networkStrength = parseInt(data);
+                if (root.simulatedLink.length === 0 && (!root._nativeStatus || !Number.isFinite(NativeNetwork.Networking.linkState.strength)) && /^yes:\d+$/.test(data))
+                    root.networkStrength = Number(data.slice(4))
             }
         }
     }
@@ -400,14 +465,14 @@ Singleton {
     Process {
         id: wifiStatusProcess
         command: ["nmcli", "radio", "wifi"]
-        Component.onCompleted: running = true
+        Component.onCompleted: running = !root._nativeStatus
         environment: ({
             LANG: "C",
             LC_ALL: "C"
         })
         stdout: StdioCollector {
             onStreamFinished: {
-                if (root.simulatedLink.length === 0)
+                if (!root._nativeStatus && root.simulatedLink.length === 0)
                     root.wifiEnabled = text.trim() === "enabled";
             }
         }
@@ -433,7 +498,7 @@ Singleton {
                         active: net[0] === "yes",
                         strength: parseInt(net[1]),
                         frequency: parseInt(net[2]),
-                        ssid: net[3],
+                        ssid: net[3]?.replace(rep2, ":"),
                         bssid: net[4]?.replace(rep2, ":") ?? "",
                         security: net[5] || "",
                         rate: net[6] || ""
@@ -495,9 +560,14 @@ Singleton {
         onExited: root.update()
     }
 
+    /// Whether the shell can reach the internet, as NetworkManager sees it. Surfaces that show online content
+    /// (wallpaper sources, news, anime, weather, calendars, lyrics) read this to say why they are empty instead of
+    /// failing quietly.
     IpcHandler {
         target: "network"
 
+        /// Print the state as JSON: `online`, `connectivity` (`full`, `limited`, `portal`, `none`, `unknown`),
+        /// connection name
         function status(): string {
             return JSON.stringify({
                 online: root.online,
@@ -509,15 +579,20 @@ Singleton {
                 name: root.networkName
             });
         }
+        /// Ask NetworkManager to check connectivity again, for example after signing in to a captive portal
         function check(): void {
             connectivityCheck.running = true;
         }
+        /// Pretend the connectivity is `none`, `limited`, `portal` or `full` until the shell restarts; any other
+        /// value clears it. For testing
         function simulate(state: string): string {
             const s = (state ?? "").trim();
             root.simulatedConnectivity = ["full", "limited", "portal", "none"].includes(s) ? s : "";
             return root.effectiveConnectivity;
         }
         // "wifi 40", "searching", "connecting", "radio off", "ethernet", "none" (no adapter) or "off".
+        /// Pretend the link is `"wifi 40"` (a signal strength), `searching`, `connecting`, `"radio off"`, `ethernet`
+        /// or `none` (no adapter) until `off` or a restart. For testing
         function simulateLink(spec: string): string {
             const words = String(spec ?? "").trim().toLowerCase().split(/\s+/).filter(w => w.length > 0);
             const kind = words[0] ?? "off";
@@ -532,6 +607,7 @@ Singleton {
             root.wifiStatus = kind === "wifi" ? "connected" : kind === "connecting" ? "connecting"
                 : kind === "searching" ? "disconnected" : "disabled";
             root.wifi = kind === "wifi";
+            root.wifiDevice = kind !== "none";
             root.networkStrength = kind === "wifi" ? Math.max(0, Math.min(100, parseInt(words[1] ?? "80") || 0)) : 0;
             root.networkName = kind === "wifi" ? "Simulated Wi-Fi" : kind === "ethernet" ? "Simulated cable" : "";
             return status();

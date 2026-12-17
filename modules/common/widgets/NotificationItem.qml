@@ -29,16 +29,11 @@ Item { // Notification item area
     property var dragIndexDiff: Math.abs(parentDragIndex - index)
     property real xOffset: dragIndexDiff == 0 ? parentDragDistance : 0
 
-    readonly property bool notificationCritical: {
-        const value = root.notificationObject?.urgency
-        if (value === undefined || value === null)
-            return false
-        return value === NotificationUrgency.Critical
-            || String(value).toLowerCase() === "critical"
-    }
+    readonly property bool notificationCritical: root.notificationObject?.urgency === NotificationUrgency.Critical
 
     readonly property string notificationSummaryText: String(root.notificationObject?.summary ?? "")
-    readonly property bool hasNotificationActions: (root.notificationObject?.actions?.length ?? 0) > 0
+    readonly property var notificationActions: (root.notificationObject?.actions ?? []).filter(action => action.identifier !== "default")
+    readonly property bool hasNotificationActions: root.notificationActions.length > 0
     readonly property string processedNotificationBodyText: {
         if (!root.notificationObject) return ""
         const body = String(root.notificationObject.body ?? "")
@@ -49,6 +44,12 @@ Item { // Notification item area
     }
 
     implicitHeight: background.implicitHeight
+
+    function open() {
+        if (!root.notificationObject) return;
+        Notifications.open(root.notificationObject.notificationId);
+        if (!root.popup) GlobalStates.sidebarRightOpen = false;
+    }
 
     function destroyWithAnimation(left = false) {
         background.anchors.leftMargin = root.xOffset; // Break binding, capture current position
@@ -94,6 +95,8 @@ Item { // Notification item area
         onClicked: (mouse) => {
             if (mouse.button === Qt.MiddleButton) {
                 root.destroyWithAnimation();
+            } else if (!moved) {
+                root.open();
             }
         }
 
@@ -353,7 +356,7 @@ Item { // Notification item area
 
                             Repeater {
                                 id: actionRepeater
-                                model: notificationObject?.actions ?? []
+                                model: root.notificationActions
                                 NotificationActionButton {
                                     required property var modelData
                                     Layout.fillWidth: true

@@ -2,72 +2,99 @@ pragma Singleton
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtCore
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Mpris
 import qs
 import qs.modules.common
+import qs.modules.common.functions
 import qs.services.deferred
 
 Singleton {
     id: root
 
+    // What YT Music keeps between sessions (queue, playlists, liked songs, recent searches, profile, where it was
+    // playing) is its own file in the state folder, never config.json: it grows with use and changes while music plays.
+    // config.json held it until 3.1 (ConfigMigrations.departures moves it here).
+    readonly property string _storePath: Directories.stateUserPath + "/ytmusic.json"
+    property var _stored: ({})
+
+    function _list(value: var): var {
+        return value ? Array.from(value) : []
+    }
+
+    function _store(key: string, value: var): void {
+        if (!root._initialized) return
+        root._stored[key] = value
+        _storeWriteTimer.restart()
+    }
+
+    function _writeStore(): void {
+        _storeWriteTimer.stop()
+        _storeFile.setText(JSON.stringify(root._stored))
+    }
+
+    Timer {
+        id: _storeWriteTimer
+        interval: 1000
+        onTriggered: root._writeStore()
+    }
+
+    FileView {
+        id: _storeFile
+        path: root._initialized ? root._storePath : ""
+        blockAllReads: true
+        printErrors: false
+    }
+
     property bool _resumeRestored: false
-    // What was last written: a paused or stopped track saves nothing new, and each write bumps the config
-    // revision, emits configChanged and rewrites the file.
+    // What was last written: a paused or stopped track saves nothing new.
     property string _resumeSignature: ""
 
     function _persistResume(): void {
         if (!root.currentVideoId) return
         const resume = {
-            'sidebar.ytmusic.resume.videoId': root.currentVideoId,
-            'sidebar.ytmusic.resume.title': root.currentTitle,
-            'sidebar.ytmusic.resume.artist': root.currentArtist,
-            'sidebar.ytmusic.resume.thumbnail': root.currentThumbnail,
-            'sidebar.ytmusic.resume.url': root.currentUrl,
-            'sidebar.ytmusic.resume.position': root.currentPosition,
-            'sidebar.ytmusic.resume.wasPlaying': root.isPlaying,
-            'sidebar.ytmusic.resume.activePlaylist': root.activePlaylist,
-            'sidebar.ytmusic.resume.currentIndex': root.currentIndex,
-            'sidebar.ytmusic.resume.activePlaylistSource': root.activePlaylistSource
+            videoId: root.currentVideoId,
+            title: root.currentTitle,
+            artist: root.currentArtist,
+            thumbnail: root.currentThumbnail,
+            url: root.currentUrl,
+            position: root.currentPosition,
+            wasPlaying: root.isPlaying,
+            activePlaylist: root._list(root.activePlaylist),
+            currentIndex: root.currentIndex,
+            activePlaylistSource: root.activePlaylistSource
         }
         const signature = JSON.stringify(resume)
         if (signature === root._resumeSignature) return
         root._resumeSignature = signature
-        Config.setNestedValues(resume)
+        root._store("resume", resume)
     }
 
     function _clearResume(): void {
         root._resumeSignature = ""
-        Config.setNestedValues({
-            'sidebar.ytmusic.resume.videoId': "",
-            'sidebar.ytmusic.resume.title': "",
-            'sidebar.ytmusic.resume.artist': "",
-            'sidebar.ytmusic.resume.thumbnail': "",
-            'sidebar.ytmusic.resume.url': "",
-            'sidebar.ytmusic.resume.position': 0,
-            'sidebar.ytmusic.resume.wasPlaying': false,
-            'sidebar.ytmusic.resume.activePlaylist': [],
-            'sidebar.ytmusic.resume.currentIndex': -1,
-            'sidebar.ytmusic.resume.activePlaylistSource': ""
-        })
+        root._store("resume", {})
     }
 
     Timer {
         id: _resumeSaveTimer
         interval: 5000
         repeat: true
-        running: root.currentVideoId !== ""
+        running: root.isPlaying && root.currentVideoId !== ""
         onTriggered: root._persistResume()
     }
 
+    onIsPlayingChanged: if (!root.isPlaying) root._persistResume()
+    onCurrentPositionChanged: if (!root.isPlaying && !root._userInitiatedPlay) root._persistResume()
+
     Component.onDestruction: {
-        if (root.currentVideoId) {
-            root._persistResume()
-            Config.flushWrites()
+        if (root.currentVideoId) root._persistResume()
+        if (_storeWriteTimer.running) {
+            _storeFile.blockWrites = true
+            root._writeStore()
         }
-        _playProc.running = false
-        _killOrphanedMpvProc.running = true
+        root._stopMpv()
     }
 
     Timer {
@@ -83,12 +110,12 @@ Singleton {
     }
 
     property bool available: false
-    property bool enabled: Config.options?.sidebar?.ytmusic?.enable ?? false
+    property bool enabled: Config.options?.ytmusic?.enable ?? false
     property bool searching: false
     property bool loading: false
     property bool libraryLoading: false
     property string error: ""
-    property bool verbose: Config.options?.sidebar?.ytmusic?.verbose ?? false
+    property bool verbose: Config.options?.ytmusic?.verbose ?? false
 
     function _log(...args) { if (root.verbose) console.log(...args) }
     
@@ -102,23 +129,23 @@ Singleton {
     
     property bool canPause: _mpvPlayer?.canPause ?? true
     property bool canSeek: _mpvPlayer?.canSeek ?? true
-    property real volume: _mpvPlayer?.volume ?? (_savedVolume / 100)
+    property real volume: _mpvPlayer?.volume ?? (musicIpc.item?.connected ? root._ipcVolume : root._savedVolume / 100)
     
-    property bool shuffleMode: Config.options?.sidebar?.ytmusic?.shuffleMode ?? false
-    property int repeatMode: Config.options?.sidebar?.ytmusic?.repeatMode ?? 0
-    readonly property bool upNextNotificationsEnabled: Config.options?.sidebar?.ytmusic?.upNextNotifications ?? true
-    readonly property bool suppressUpNextInFullscreen: Config.options?.sidebar?.ytmusic?.suppressUpNextInFullscreen ?? true
+    property bool shuffleMode: Config.options?.ytmusic?.shuffleMode ?? false
+    property int repeatMode: Config.options?.ytmusic?.repeatMode ?? 0
+    readonly property bool upNextNotificationsEnabled: Config.options?.ytmusic?.upNextNotifications ?? true
+    readonly property bool suppressUpNextInFullscreen: Config.options?.ytmusic?.suppressUpNextInFullscreen ?? true
     
-    property string audioQuality: Config.options?.sidebar?.ytmusic?.audioQuality ?? "best"
+    property string audioQuality: Config.options?.ytmusic?.audioQuality ?? "best"
     onAudioQualityChanged: {
-        Config.setNestedValue('sidebar.ytmusic.audioQuality', audioQuality)
+        Config.setNestedValue('ytmusic.audioQuality', audioQuality)
         // Apply the new quality to what's playing NOW (mpv's --ytdl-format is fixed at launch),
         // so the Settings control visibly correlates instead of only affecting the next track.
         if (root.currentVideoId !== "") root._reloadCurrentTrack()
     }
     // EBU R128 loudness normalization — matches YouTube Music's consistent ~-14 LUFS so tracks
     // don't jump between quiet/harsh. Applied as an mpv audio filter; reloads live like quality.
-    readonly property bool normalizeVolume: Config.options?.sidebar?.ytmusic?.normalizeVolume ?? true
+    readonly property bool normalizeVolume: Config.options?.ytmusic?.normalizeVolume ?? true
     onNormalizeVolumeChanged: if (root.currentVideoId !== "") root._reloadCurrentTrack()
 
     // Maps audioQuality setting to yt-dlp format string for mpv's --ytdl-format.
@@ -147,8 +174,8 @@ Singleton {
         _playDelayTimer.restart()
     }
 
-    onShuffleModeChanged: Config.setNestedValue('sidebar.ytmusic.shuffleMode', shuffleMode)
-    onRepeatModeChanged: Config.setNestedValue('sidebar.ytmusic.repeatMode', repeatMode)
+    onShuffleModeChanged: Config.setNestedValue('ytmusic.shuffleMode', shuffleMode)
+    onRepeatModeChanged: Config.setNestedValue('ytmusic.repeatMode', repeatMode)
     
     property var searchResults: []
     property var recentSearches: []
@@ -162,8 +189,6 @@ Singleton {
     property int currentIndex: -1
     property string activePlaylistSource: ""
     
-    // currentArtistInfo removed — was declared but never populated.
-    // Artist header UI in YtMusicView was dead code.
     
     property string userName: ""
     property string userAvatar: ""
@@ -219,18 +244,12 @@ Singleton {
     readonly property bool canGoPrevious: hasActivePlaylist && (currentIndex > 0 || repeatMode === 2 || currentPosition > 3)
     
     function _isOurMpv(player): bool {
-        if (!player) return false
-        const id = (player.identity ?? "").toLowerCase()
-        const entry = (player.desktopEntry ?? "").toLowerCase()
-        if (id !== "mpv" && !id.includes("mpv") && entry !== "mpv" && !entry.includes("mpv")) return false
-        const trackUrl = player.metadata?.["xesam:url"] ?? ""
-        if (trackUrl.includes("youtube.com") || trackUrl.includes("youtu.be")) return true
-        if (root.currentVideoId && MprisController.titleOf(player)) {
-            const playerTitle = MprisController.titleOf(player).toLowerCase()
-            const currentTitleLower = root.currentTitle.toLowerCase()
-            if (playerTitle.includes(currentTitleLower) || currentTitleLower.includes(playerTitle)) return true
-        }
-        return false
+        // mpv-mpris includes audio-client-name in the bus name. Never adopt an
+        // unrelated mpv because it plays a YouTube URL or a similarly named track.
+        const prefix = "org.mpris.MediaPlayer2.mpv." + root._playerName
+        const name = player?.dbusName ?? ""
+        return root.enabled && _playProc.running && !root._userInitiatedPlay
+            && root._playerName !== "" && (name === prefix || name.startsWith(prefix + ".instance-"))
     }
 
     Instantiator {
@@ -382,9 +401,6 @@ Singleton {
     function _initialize() {
         if (root._initialized) return
         root._initialized = true
-        // Kill any mpv orphans from previous sessions before doing anything else
-        _killOrphanedMpvProc.running = true
-
         _checkAvailability.running = true
         _checkMpvMpris.running = true
         _detectDefaultBrowserProc.running = true
@@ -396,7 +412,7 @@ Singleton {
         // Restore previous playback session if applicable.
         if (!root._resumeRestored) {
             root._resumeRestored = true
-            const r = Config.options?.sidebar?.ytmusic?.resume
+            const r = root._stored.resume
             if (r?.videoId && r.wasPlaying && !root.currentVideoId) {
                 const item = {
                     videoId: r.videoId,
@@ -419,94 +435,40 @@ Singleton {
         }
     }
 
+    // One persistent JSON IPC connection per owned player; property observations
+    // replace the four periodic shell/socat queries, including without mpv-mpris.
+    Loader {
+        id: musicIpc
+        active: _playProc.running && !root._userInitiatedPlay && root.currentVideoId !== ""
+        sourceComponent: MpvIpc {
+            musicOnly: true
+            onPositionChanged: if (connected) root.currentPosition = position
+            onDurationChanged: if (connected && duration > 0) root.currentDuration = duration
+            onPausedChanged: if (connected) root._ipcPaused = paused
+            onVolumeChanged: if (connected) root._ipcVolume = volume / 100
+            onEofReachedChanged: {
+                root._ipcEofReached = eofReached
+                if (!eofReached) root._autoAdvanceTriggered = false
+                else if (connected && !root._autoAdvanceTriggered && !root._userInitiatedPlay && root.currentVideoId !== "") {
+                    root._advanceAfterEnd()
+                }
+            }
+        }
+        onLoaded: item.begin(root.ipcSocket, "")
+    }
+
     Timer {
         interval: 500
-        running: root.currentVideoId !== ""
         repeat: true
+        running: !!root._mpvPlayer && !(musicIpc.item?.connected ?? false) && !root._userInitiatedPlay
         onTriggered: {
-            if (root._mpvPlayer) {
-                root.currentPosition = root._mpvPlayer.position
-                root._ipcPaused = !root._mpvPlayer.isPlaying
-                if (root.currentDuration <= 0 && root._mpvPlayer.length > 0)
-                    root.currentDuration = root._mpvPlayer.length
-            } else if (!root._userInitiatedPlay) {
-                _ipcQueryProc.running = true
-                _ipcPauseQueryProc.running = true
-            }
-
-            // mpv knows the real duration once the stream is loaded; MPRIS `length` is often
-            // missing for yt-dlp-streamed tracks, leaving the player stuck at 0:00. Query it
-            // directly until we have it (stops firing once known).
-            if (root.currentDuration <= 0 && root.ipcSocket)
-                _ipcDurationQueryProc.running = true
-
-            // Don't query EOF while a new play is pending — the old socket
-            // would return stale eof-reached=true and cause double-advance.
-            if (!root._userInitiatedPlay)
-                _ipcEofQueryProc.running = true
-
-            // Covers keep-open style endings where mpv doesn't exit,
-            // so onExited never fires but eof-reached becomes true.
-            // Also guard against stale EOF from old mpv when user initiated a new play.
-            if (root._ipcEofReached && !root._autoAdvanceTriggered && !root._userInitiatedPlay && root.currentVideoId !== "") {
-                root._autoAdvanceTriggered = true
-                root.playNext(true)
-            }
-        }
-    }
-    
-    Process {
-        id: _ipcQueryProc
-        command: ["/bin/sh", "-c", "echo '{ \"command\": [\"get_property\", \"time-pos\"] }' | socat - " + root.ipcSocket + " 2>/dev/null"]
-        stdout: SplitParser {
-            onRead: line => {
-                try {
-                    const res = JSON.parse(line)
-                    if (res.data !== undefined) root.currentPosition = res.data
-                } catch(e) {}
-            }
-        }
-    }
-    
-    Process {
-        id: _ipcDurationQueryProc
-        command: ["/bin/sh", "-c", "echo '{ \"command\": [\"get_property\", \"duration\"] }' | socat - " + root.ipcSocket + " 2>/dev/null"]
-        stdout: SplitParser {
-            onRead: line => {
-                try {
-                    const res = JSON.parse(line)
-                    if (typeof res.data === "number" && res.data > 0) root.currentDuration = res.data
-                } catch(e) {}
-            }
+            root.currentPosition = root._mpvPlayer.position
+            root._ipcPaused = !root._mpvPlayer.isPlaying
+            if (root.currentDuration <= 0 && root._mpvPlayer.length > 0)
+                root.currentDuration = root._mpvPlayer.length
         }
     }
 
-    Process {
-        id: _ipcPauseQueryProc
-        command: ["/bin/sh", "-c", "echo '{ \"command\": [\"get_property\", \"pause\"] }' | socat - " + root.ipcSocket + " 2>/dev/null"]
-        stdout: SplitParser {
-            onRead: line => {
-                try {
-                    const res = JSON.parse(line)
-                    if (res.data !== undefined) root._ipcPaused = res.data
-                } catch(e) {}
-            }
-        }
-    }
-
-    Process {
-        id: _ipcEofQueryProc
-        command: ["/bin/sh", "-c", "echo '{ \"command\": [\"get_property\", \"eof-reached\"] }' | socat - " + root.ipcSocket + " 2>/dev/null"]
-        stdout: SplitParser {
-            onRead: line => {
-                try {
-                    const res = JSON.parse(line)
-                    if (res.data !== undefined) root._ipcEofReached = !!res.data
-                } catch(e) {}
-            }
-        }
-    }
-    
     property bool _ipcPaused: false
     property bool _ipcEofReached: false
     property bool _autoAdvanceTriggered: false
@@ -526,7 +488,11 @@ Singleton {
     }
 
     function search(query, filter): void {
-        if (!query.trim() || !root.available) return
+        if (!query.trim()) return
+        if (!root.available && !InnerTube.available) {
+            if (!_checkAvailability.running) _checkAvailability.running = true
+            return
+        }
         root.error = ""
         const trimmed = query.trim()
         const f = filter || "songs"
@@ -556,7 +522,7 @@ Singleton {
         root.searchResults = []
         _searchQuery = trimmed
         // Prefer the InnerTube engine (no browser cookies, real YT Music songs).
-        // Fall back to yt-dlp only when ytmusicapi is unavailable.
+        // Fall back to yt-dlp only when InnerTube is unavailable.
         if (InnerTube.available) {
             root._searchViaInnerTube = true
             InnerTube.search(trimmed, f)
@@ -601,13 +567,23 @@ Singleton {
         function onSearchResultsChanged() {
             if (!root._searchViaInnerTube) return
             root.searchResults = InnerTube.searchResults
-            root.searching = false
-            root._searchViaInnerTube = false
+            if (!InnerTube.searching) {
+                root.searching = false
+                root._searchViaInnerTube = false
+            }
+        }
+        function onSearchingChanged() {
+            if (root._searchViaInnerTube) {
+                root.searching = InnerTube.searching
+                if (!InnerTube.searching) {
+                    root.searchResults = InnerTube.searchResults
+                    root._searchViaInnerTube = false
+                }
+            }
         }
         function onRadioTracksChanged() { root._onRadioTracks() }
     }
     
-    // clearArtistInfo() removed — currentArtistInfo was dead code
 
     property var _pendingItem: null
     property var _pendingAvailabilityItem: null
@@ -733,9 +709,8 @@ Singleton {
         // Mark this exit as intentional before stopping mpv. Depending on timing, Quickshell may
         // deliver onExited synchronously or after the rest of this function has cleared the track.
         root._userInitiatedPlay = true
-        _playProc.running = false
-        _killOrphanedMpvProc.running = true // kill any orphaned mpv too
-        _stopProc.running = true  // clean up socket
+        root._pendingAvailabilityItem = null
+        root._stopMpv()
         _playDelayTimer.stop()
         root.loading = false
         root._autoAdvanceTriggered = false
@@ -822,15 +797,17 @@ Singleton {
         return false
     }
 
-    Process {
-        id: _ipcProc
-        property string commandData
-        command: ["/bin/sh", "-c", "echo '" + commandData + "' | socat - " + root.ipcSocket + " 2>/dev/null"]
+    function _advanceAfterEnd(): void {
+        root._autoAdvanceTriggered = true
+        if (root.repeatMode === 1) {
+            root._playInternal({videoId: root.currentVideoId, title: root.currentTitle,
+                artist: root.currentArtist, thumbnail: root.currentThumbnail,
+                url: root._playUrl, duration: root.currentDuration})
+        } else root.playNext(true)
     }
-    
+
     function _sendIpc(cmd): void {
-        _ipcProc.commandData = JSON.stringify({ command: cmd })
-        _ipcProc.running = true
+        musicIpc.item?.send(cmd)
     }
 
     function togglePlaying(): void {
@@ -853,7 +830,8 @@ Singleton {
     function setVolume(vol): void {
         const clamped = Math.max(0, Math.min(1, vol))
         root._savedVolume = Math.round(clamped * 100)
-        Config.setNestedValue("sidebar.ytmusic.volume", root._savedVolume)
+        root._ipcVolume = clamped
+        Config.setNestedValue("ytmusic.volume", root._savedVolume)
         if (root._mpvPlayer) {
             root._mpvPlayer.volume = clamped
         } else {
@@ -862,11 +840,11 @@ Singleton {
     }
     
     function getVolume(): real {
-        return root._mpvPlayer?.volume ?? root._ipcVolume
+        return root.volume
     }
     
     property real _ipcVolume: 1.0
-    property int _savedVolume: Config.options?.sidebar?.ytmusic?.volume ?? 100
+    property int _savedVolume: Config.options?.ytmusic?.volume ?? 100
 
     function toggleShuffle(): void {
         root.shuffleMode = !root.shuffleMode
@@ -893,7 +871,7 @@ Singleton {
         const body = artist.length > 0 ? `${title} - ${artist}` : title
 
         Quickshell.execDetached([
-            "/usr/bin/notify-send",
+            "notify-send",
             Translation.tr("Up Next"),
             body,
             "-a", "YtMusic",
@@ -1086,7 +1064,7 @@ Singleton {
         })
         if (liked.length > root.maxLikedSongs) liked = liked.slice(0, root.maxLikedSongs)
         root.likedSongs = liked
-        Config.setNestedValue('sidebar.ytmusic.liked', root.likedSongs)
+        root._persistLiked()
         // Prefer the InnerTube account login; fall back to the legacy YouTube Data OAuth.
         if (InnerTube.authenticated) {
             InnerTube.rateSong(root.currentVideoId, true)
@@ -1102,7 +1080,7 @@ Singleton {
         let liked = [...root.likedSongs]
         liked.splice(idx, 1)
         root.likedSongs = liked
-        Config.setNestedValue('sidebar.ytmusic.liked', root.likedSongs)
+        root._persistLiked()
         // Prefer the InnerTube account login; fall back to the legacy YouTube Data OAuth.
         if (InnerTube.authenticated) {
             InnerTube.rateSong(videoId, false)
@@ -1115,13 +1093,13 @@ Singleton {
     Process {
         id: _rateLikeProc
         property string _videoId: ""
-        command: ["python3", Directories.scriptPath + "/ytmusic_rate.py", "like", _videoId]
+        command: [Directories.accelPath, "ytmusic-rate", "like", _videoId]
     }
 
     Process {
         id: _rateUnlikeProc
         property string _videoId: ""
-        command: ["python3", Directories.scriptPath + "/ytmusic_rate.py", "unlike", _videoId]
+        command: [Directories.accelPath, "ytmusic-rate", "unlike", _videoId]
     }
 
     // ── OAuth Setup ────────────────────────────────────────────────────
@@ -1145,7 +1123,6 @@ Singleton {
         root.oauthVerificationUrl = ""
         root.oauthDeviceCode = ""
         root.oauthSetupError = ""
-        _oauthPollTimer.running = false
     }
 
     function disconnectOAuth(): void {
@@ -1157,7 +1134,7 @@ Singleton {
 
     Process {
         id: _oauthCheckProc
-        command: ["python3", Directories.scriptPath + "/ytmusic_rate.py", "check"]
+        command: [Directories.accelPath, "ytmusic-rate", "check"]
         stdout: SplitParser {
             onRead: data => {
                 try {
@@ -1173,7 +1150,7 @@ Singleton {
         id: _oauthRequestProc
         property string _clientId: ""
         property string _clientSecret: ""
-        command: ["python3", Directories.scriptPath + "/ytmusic_rate.py", "setup-request", _clientId, _clientSecret]
+        command: [Directories.accelPath, "ytmusic-rate", "setup-request", _clientId, _clientSecret]
         stdout: SplitParser {
             onRead: data => {
                 try {
@@ -1182,11 +1159,11 @@ Singleton {
                         root.oauthSetupError = r.error
                         return
                     }
+                    if (!root.oauthSetupActive) return
                     root.oauthUserCode = r.user_code
                     root.oauthVerificationUrl = r.verification_url
                     root.oauthDeviceCode = r.device_code
                     _oauthPollTimer.interval = (r.interval || 5) * 1000
-                    _oauthPollTimer.running = true
                 } catch(e) {
                     root.oauthSetupError = "Failed to parse response"
                 }
@@ -1198,7 +1175,9 @@ Singleton {
         id: _oauthPollTimer
         interval: 5000
         repeat: true
+        running: root.oauthSetupActive && root.oauthDeviceCode.length > 0
         onTriggered: {
+            if (_oauthPollProc.running) return
             _oauthPollProc._clientId = root._oauthClientId
             _oauthPollProc._clientSecret = root._oauthClientSecret
             _oauthPollProc._deviceCode = root.oauthDeviceCode
@@ -1211,13 +1190,13 @@ Singleton {
         property string _clientId: ""
         property string _clientSecret: ""
         property string _deviceCode: ""
-        command: ["python3", Directories.scriptPath + "/ytmusic_rate.py", "setup-poll", _clientId, _clientSecret, _deviceCode]
+        command: [Directories.accelPath, "ytmusic-rate", "setup-poll", _clientId, _clientSecret, _deviceCode]
         stdout: SplitParser {
             onRead: data => {
                 try {
                     const r = JSON.parse(data)
+                    if (!root.oauthSetupActive) return
                     if (r.status === "authorized") {
-                        _oauthPollTimer.running = false
                         root.oauthSetupActive = false
                         root.oauthUserCode = ""
                         root.oauthDeviceCode = ""
@@ -1227,7 +1206,6 @@ Singleton {
                         // keep polling
                         if (r.status === "slow_down") _oauthPollTimer.interval += 2000
                     } else {
-                        _oauthPollTimer.running = false
                         root.oauthSetupError = r.error || "Authorization failed"
                         root.oauthSetupActive = false
                     }
@@ -1238,7 +1216,7 @@ Singleton {
 
     Process {
         id: _oauthDeleteProc
-        command: ["/bin/sh", "-c", "rm -f \"${XDG_CONFIG_HOME:-$HOME/.config}/illogical-impulse/ytmusic_oauth.json\""]
+        command: ["rm", "-f", "--", (Quickshell.env("XDG_CONFIG_HOME") || Directories.homePath + "/.config") + "/illogical-impulse/ytmusic_oauth.json"]
     }
 
     function playPlaylist(playlistIndex, shuffle): void {
@@ -1261,7 +1239,7 @@ Singleton {
         root.googleChecking = true
         root.googleBrowser = browser || ""
         root._useManualCookies = false
-        Config.setNestedValue('sidebar.ytmusic.useManualCookies', false)
+        Config.setNestedValue('ytmusic.useManualCookies', false)
         InnerTube.connect(browser || "auto")
     }
 
@@ -1271,8 +1249,8 @@ Singleton {
         root._useManualCookies = true
         root.googleError = ""
         root.googleChecking = true
-        Config.setNestedValue('sidebar.ytmusic.cookiesPath', path)
-        Config.setNestedValue('sidebar.ytmusic.useManualCookies', true)
+        Config.setNestedValue('ytmusic.cookiesPath', path)
+        Config.setNestedValue('ytmusic.useManualCookies', true)
         InnerTube.connectManual(path)
     }
 
@@ -1280,17 +1258,13 @@ Singleton {
         root.googleError = ""
         root.googleChecking = false
         root.ytMusicPlaylists = []
-        root._resolvedBrowserArg = ""
         root.userName = ""
         root.userAvatar = ""
         root.userChannelUrl = ""
         Config.setNestedValues({
-            'sidebar.ytmusic.connected': false,
-            'sidebar.ytmusic.resolvedBrowserArg': "",
-            'sidebar.ytmusic.profile.name': "",
-            'sidebar.ytmusic.profile.avatar': "",
-            'sidebar.ytmusic.profile.url': ""
+            'ytmusic.connected': false
         })
+        root._store("profile", {})
         InnerTube.disconnect()
     }
     
@@ -1304,7 +1278,7 @@ Singleton {
     
     Process {
         id: _fetchProfileProc
-        command: [root._ytDlpRunner,
+        command: [Directories.inir, "__yt-dlp",
             ...root._cookieArgs,
             "--flat-playlist",
             "--playlist-end", "1",
@@ -1326,7 +1300,7 @@ Singleton {
     
     Process {
         id: _fetchAvatarProc
-        command: [root._ytDlpRunner,
+        command: [Directories.inir, "__yt-dlp",
             ...root._cookieArgs,
             "--dump-json",
             root.userChannelUrl
@@ -1353,11 +1327,7 @@ Singleton {
     }
     
     function _persistProfile(): void {
-        Config.setNestedValues({
-            'sidebar.ytmusic.profile.name': root.userName,
-            'sidebar.ytmusic.profile.avatar': root.userAvatar,
-            'sidebar.ytmusic.profile.url': root.userChannelUrl
-        })
+        root._store("profile", { name: root.userName, avatar: root.userAvatar, url: root.userChannelUrl })
     }
     
     function openYtMusicInBrowser(): void {
@@ -1367,7 +1337,6 @@ Singleton {
     function retryConnection(): void {
         root.googleError = ""
         root.googleChecking = true
-        root._resolvedBrowserArg = ""
         _checkGoogleConnection()
     }
     
@@ -1377,7 +1346,7 @@ Singleton {
 
     Process {
         id: _fetchLikedProc
-        command: [root._ytDlpRunner,
+        command: [Directories.inir, "__yt-dlp",
             ...root._cookieArgs,
             "--flat-playlist",
             "-j",
@@ -1412,8 +1381,7 @@ Singleton {
             if (code === 0 && _fetchLikedProc.newLiked.length > 0) {
                 root.likedSongs = _fetchLikedProc.newLiked
                 root.lastLikedSync = new Date().toLocaleString(Qt.locale(), "yyyy-MM-dd hh:mm")
-                Config.setNestedValue('sidebar.ytmusic.liked', root.likedSongs)
-                Config.setNestedValue('sidebar.ytmusic.lastLikedSync', root.lastLikedSync)
+                root._persistLiked()
             } else {
                 // Error or empty result — try YouTube LL fallback
                 _fetchLikedFallbackProc.running = true
@@ -1423,7 +1391,7 @@ Singleton {
     
     Process {
         id: _fetchLikedFallbackProc
-        command: [root._ytDlpRunner,
+        command: [Directories.inir, "__yt-dlp",
             ...root._cookieArgs,
             "--flat-playlist",
             "-j",
@@ -1464,8 +1432,7 @@ Singleton {
             if (code === 0 && _fetchLikedFallbackProc.newLiked.length > 0) {
                 root.likedSongs = _fetchLikedFallbackProc.newLiked
                 root.lastLikedSync = new Date().toLocaleString(Qt.locale(), "yyyy-MM-dd hh:mm")
-                Config.setNestedValue('sidebar.ytmusic.liked', root.likedSongs)
-                Config.setNestedValue('sidebar.ytmusic.lastLikedSync', root.lastLikedSync)
+                root._persistLiked()
             }
         }
     }
@@ -1486,12 +1453,12 @@ Singleton {
     Process {
         id: _fetchLikedOAuthProc
         property var _items: []
-        command: ["python3", Directories.scriptPath + "/ytmusic_rate.py", "fetch-liked"]
+        command: [Directories.accelPath, "ytmusic-rate", "fetch-liked"]
         stdout: SplitParser {
             onRead: data => {
                 try {
                     const r = JSON.parse(data)
-                    if (r._done || r._error) return
+                    if (!r.videoId) return
                     _fetchLikedOAuthProc._items.push(r)
                 } catch(e) {}
             }
@@ -1500,8 +1467,7 @@ Singleton {
             if (_fetchLikedOAuthProc._items.length > 0) {
                 root.likedSongs = _fetchLikedOAuthProc._items
                 root.lastLikedSync = new Date().toLocaleString(Qt.locale(), "yyyy-MM-dd hh:mm")
-                Config.setNestedValue('sidebar.ytmusic.liked', root.likedSongs)
-                Config.setNestedValue('sidebar.ytmusic.lastLikedSync', root.lastLikedSync)
+                root._persistLiked()
                 root.syncingLiked = false
             } else if (root.googleConnected) {
                 // OAuth returned empty or failed — fallback to cookie method
@@ -1551,15 +1517,6 @@ Singleton {
     property bool _relatedQueuePending: false
 
     readonly property string _cookiesFilePath: Directories.shellConfig + "/yt-cookies.txt"
-    readonly property var _firefoxForks: ["zen", "librewolf", "floorp", "waterfox"]
-
-    // Resolved browser arg for --cookies-from-browser (e.g. "firefox:/path/to/profile" for forks)
-    // Persisted so it survives restarts without re-resolving
-    property string _resolvedBrowserArg: ""
-
-    // True when _resolvedBrowserArg is ready to use (non-empty or non-firefox-fork)
-    readonly property bool _browserArgReady: root._resolvedBrowserArg !== "" || !root._firefoxForks.includes(root.googleBrowser)
-
     // Unified cookie source: the InnerTube account flow now owns connecting and maintains the
     // shared yt-cookies.txt (rotation-safe direct read). Playback reads that static file rather
     // than yt-dlp's --cookies-from-browser, whose completed YouTube request rotates and invalidates
@@ -1567,7 +1524,6 @@ Singleton {
     // Only use cookies after a session has been validated in this process. The persisted flag is
     // merely an auto-heal hint; using it directly feeds stale cookies to yt-dlp during startup.
     readonly property bool _hasCookieSession: InnerTube.authenticated || root.googleConnected
-    readonly property string _ytDlpRunner: Directories.scriptPath + "/yt-dlp-runtime.sh"
     readonly property var _ytDlpRuntimeArgs: ["--js-runtimes", "deno", "--remote-components", "ejs:github"]
     property var _cookieArgs: root._hasCookieSession
         ? ["--cookies", root._mpvCookiesFile, ...root._ytDlpRuntimeArgs]
@@ -1591,37 +1547,37 @@ Singleton {
     }
     
     function _loadData(): void {
-        root.recentSearches = Config.options?.sidebar?.ytmusic?.recentSearches ?? []
-        root.queue = Config.options?.sidebar?.ytmusic?.queue ?? []
-        root.playlists = Config.options?.sidebar?.ytmusic?.playlists ?? []
-        root.likedSongs = Config.options?.sidebar?.ytmusic?.liked ?? []
-        root.lastLikedSync = Config.options?.sidebar?.ytmusic?.lastLikedSync ?? ""
-        root.customCookiesPath = Config.options?.sidebar?.ytmusic?.cookiesPath ?? ""
-        root._useManualCookies = Config.options?.sidebar?.ytmusic?.useManualCookies ?? false
+        try {
+            root._stored = JSON.parse(_storeFile.text() || "{}") ?? {}
+        } catch (e) {
+            console.warn("[YtMusic] unreadable " + root._storePath + ", starting empty:", e)
+            root._stored = {}
+        }
+        root.recentSearches = root._stored.recentSearches ?? []
+        root.queue = root._stored.queue ?? []
+        root.playlists = root._stored.playlists ?? []
+        root.likedSongs = root._stored.liked ?? []
+        root.lastLikedSync = root._stored.lastLikedSync ?? ""
+        root.customCookiesPath = Config.options?.ytmusic?.cookiesPath ?? ""
+        root._useManualCookies = Config.options?.ytmusic?.useManualCookies ?? false
         
-        const profile = Config.options?.sidebar?.ytmusic?.profile
+        const profile = root._stored.profile
         if (profile) {
             root.userName = profile.name ?? ""
             root.userAvatar = profile.avatar ?? ""
             root.userChannelUrl = profile.url ?? ""
         }
         
-        const savedBrowser = Config.options?.sidebar?.ytmusic?.browser
+        const savedBrowser = Config.options?.ytmusic?.browser
         if (savedBrowser) {
             root.googleBrowser = savedBrowser
-        }
-        
-        // Restore persisted resolved browser arg (avoids re-resolving on restart)
-        const savedResolvedArg = Config.options?.sidebar?.ytmusic?.resolvedBrowserArg ?? ""
-        if (savedResolvedArg) {
-            root._resolvedBrowserArg = savedResolvedArg
         }
         
     }
 
     Process {
         id: _detectDefaultBrowserProc
-        command: ["/usr/bin/xdg-settings", "get", "default-web-browser"]
+        command: ["xdg-settings", "get", "default-web-browser"]
         stdout: SplitParser {
             onRead: line => {
                 const desktop = line.trim().toLowerCase()
@@ -1635,7 +1591,7 @@ Singleton {
                 else if (desktop.includes("edge")) browser = "edge"
                 else if (desktop.includes("zen")) browser = "zen"
                 
-                if (browser && !Config.options?.sidebar?.ytmusic?.browser) {
+                if (browser && !Config.options?.ytmusic?.browser) {
                     root.googleBrowser = browser
                     root.defaultBrowser = browser
                 }
@@ -1645,11 +1601,7 @@ Singleton {
 
     Process {
         id: _detectBrowsersProc
-        command: ["/bin/bash", "-c", `
-            for path in ~/.mozilla/firefox ~/.config/google-chrome ~/.config/chromium ~/.config/BraveSoftware ~/.config/vivaldi ~/.config/opera ~/.config/microsoft-edge ~/.zen ~/.librewolf ~/.floorp ~/.waterfox; do
-                [ -d "$path" ] && echo "$path"
-            done
-        `]
+        command: [Directories.inir, "__media-probe", "browsers"]
         stdout: SplitParser {
             onRead: line => {
                 const path = line.trim()
@@ -1679,63 +1631,22 @@ Singleton {
     }
 
     function _persistRecentSearches(): void {
-        Config.setNestedValue('sidebar.ytmusic.recentSearches', root.recentSearches)
+        root._store("recentSearches", root._list(root.recentSearches))
     }
 
     function _persistQueue(): void {
-        Config.setNestedValue('sidebar.ytmusic.queue', root.queue)
+        root._store("queue", root._list(root.queue))
     }
 
     function _persistPlaylists(): void {
-        Config.setNestedValue('sidebar.ytmusic.playlists', root.playlists)
+        root._store("playlists", root._list(root.playlists))
     }
 
-    function _resolveBrowserArg(): void {
-        if (root._firefoxForks.includes(root.googleBrowser)) {
-            _resolveBrowserArgProc.running = true
-        } else {
-            root._resolvedBrowserArg = root.googleBrowser
-        }
+    function _persistLiked(): void {
+        root._store("liked", root._list(root.likedSongs))
+        root._store("lastLikedSync", root.lastLikedSync)
     }
 
-    // Resolves firefox:/path/to/profile for Firefox forks
-    Process {
-        id: _resolveBrowserArgProc
-        property bool _pendingCheck: false
-        command: ["python3", "-c", `
-import sys, os, glob
-browser = '` + root.googleBrowser + `'
-forks = {"zen":"~/.zen","librewolf":"~/.librewolf","floorp":"~/.floorp","waterfox":"~/.waterfox","firefox":"~/.mozilla/firefox"}
-base = os.path.expanduser(forks.get(browser, "~/.mozilla/firefox"))
-if not os.path.exists(base):
-    print("")
-    sys.exit(0)
-for pattern in ["*.default-release", "*.default"]:
-    for m in glob.glob(os.path.join(base, pattern)):
-        if os.path.isdir(m) and os.path.exists(os.path.join(m, "cookies.sqlite")):
-            print("firefox:" + m)
-            sys.exit(0)
-for item in sorted(os.listdir(base)):
-    p = os.path.join(base, item)
-    if os.path.isdir(p) and os.path.exists(os.path.join(p, "cookies.sqlite")):
-        print("firefox:" + p)
-        sys.exit(0)
-print("")
-`]
-        stdout: SplitParser {
-            onRead: line => {
-                const resolved = line.trim()
-                if (resolved) {
-                    root._resolvedBrowserArg = resolved
-                    Config.setNestedValue('sidebar.ytmusic.resolvedBrowserArg', resolved)
-                    root._log("[YtMusic] Resolved browser arg:", resolved)
-                }
-            }
-        }
-        onExited: {
-            _resolveBrowserArgProc._pendingCheck = false
-        }
-    }
 
     function _checkGoogleConnection(): void {
         root.googleChecking = true
@@ -1747,15 +1658,19 @@ print("")
         id: _playDelayTimer
         interval: 200
         onTriggered: {
-            // Reset auto-advance and EOF flags — the new play supersedes any pending advance.
+            if (root.currentVideoId === "" || !root.enabled) return
+            // Wait for the exact previous Process to exit; never remove its
+            // socket or start a replacement while it is still alive.
+            if (_playProc.running) {
+                _playDelayTimer.restart()
+                return
+            }
             root._autoAdvanceTriggered = false
             root._ipcEofReached = false
-            // KEEP _userInitiatedPlay = true here! When _playProc.running = true kills
-            // the old mpv, onExited fires synchronously. If _userInitiatedPlay were false,
-            // that onExited would pass the guard and trigger a spurious playNext().
-            // _userInitiatedPlay is cleared in _playProc.onRunningChanged when the new
-            // mpv actually starts.
-
+            root._ipcPaused = false
+            root._playGeneration++
+            root._playerName = root._playerSession + "-g" + root._playGeneration
+            root.ipcSocket = root._socketDirectory + "/" + root._playerName + ".sock"
             _playProc.running = true
         }
     }
@@ -1771,24 +1686,26 @@ print("")
         id: _checkMpvMpris
         // Distribution packages normally autoload this plugin from /etc/mpv/scripts.
         // Passing --script as well registers the same MPRIS objects twice.
-        command: ["/bin/sh", "-c", "test -f /usr/lib/mpv-mpris/mpris.so && test ! -e /etc/mpv/scripts/mpris.so && test ! -e \"$HOME/.config/mpv/scripts/mpris.so\""]
+        command: [Directories.inir, "__media-probe", "mpv-mpris"]
         onExited: (code) => { root._mpvMprisNeedsExplicitLoad = (code === 0) }
     }
 
+    property string _ytDlpRunner: "yt-dlp"
+
     Process {
         id: _checkAvailability
-        // Playback owns yt-dlp + mpv + a supported JS runtime. socat is the IPC
-        // fallback when MPRIS is absent. Setup/Doctor own installation/repair.
-        command: ["/bin/bash", "-c", "missing=''; \"$1\" --help 2>/dev/null | grep -q -- '--js-runtimes' || missing=\"$missing yt-dlp>=2025.11.12\"; command -v mpv >/dev/null || missing=\"$missing mpv\"; command -v socat >/dev/null || missing=\"$missing socat\"; command -v deno >/dev/null || missing=\"$missing deno\"; [ -z \"$missing\" ] && exit 0 || { echo \"$missing\"; exit 1; }", "_", root._ytDlpRunner]
-        stdout: SplitParser {
-            onRead: line => {
-                if (line.trim()) {
-                    root.googleError = Translation.tr("YT Music runtime unavailable. Run inir doctor.")
-                    root._log("[YtMusic] Missing dependencies:" + line.trim())
-                }
-            }
-        }
+        // Playback owns yt-dlp + mpv + a supported JS runtime. The native
+        // JSON socket works without MPRIS. Setup/Doctor own installation/repair.
+        command: [Directories.inir, "__media-probe", "ytmusic"]
+        stdout: StdioCollector { id: _ytDlpPath }
+        stderr: StdioCollector { id: _ytDlpProbeError }
         onExited: (code) => {
+            if (code === 0 && _ytDlpPath.text.trim().length > 0)
+                root._ytDlpRunner = _ytDlpPath.text.trim()
+            if (code !== 0) {
+                root.googleError = Translation.tr("YT Music runtime unavailable. Run inir doctor.")
+                root._log("[YtMusic] Missing dependencies:" + _ytDlpProbeError.text.trim())
+            }
             root.available = (code === 0)
             root._log("[YtMusic] Dependencies check:", root.available ? "OK" : "FAILED")
             if (root._pendingAvailabilityItem) {
@@ -1805,29 +1722,13 @@ print("")
     }
 
     Process {
-        id: _exportCookiesProc
-        command: ["python3", Directories.scriptPath + "/ytmusic_auth.py", root.googleBrowser]
-        stdout: SplitParser {
-            onRead: line => {
-                try {
-                    const res = JSON.parse(line)
-                    if (res.status === "success" && res.cookies_path) {
-                        root.customCookiesPath = res.cookies_path
-                        Config.setNestedValue('sidebar.ytmusic.cookiesPath', res.cookies_path)
-                    }
-                } catch (e) {}
-            }
-        }
-    }
-
-    Process {
         id: _deleteCookiesProc
         command: ["/bin/rm", "-f", "--", root._cookiesFilePath, root._playbackCookiesFile]
     }
 
     Process {
         id: _searchProc
-        command: [root._ytDlpRunner,
+        command: [Directories.inir, "__yt-dlp",
             ...root._cookieArgs,
             "--flat-playlist",
             "--no-warnings",
@@ -1879,7 +1780,7 @@ print("")
     Process {
         id: _resolveYoutubeTrackProc
         property var item: null
-        command: [root._ytDlpRunner,
+        command: [Directories.inir, "__yt-dlp",
             ...root._cookieArgs,
             "-j",
             "--no-warnings",
@@ -1920,7 +1821,7 @@ print("")
     Process {
         id: _resolveYoutubePlaylistProc
         property var items: []
-        command: [root._ytDlpRunner,
+        command: [Directories.inir, "__yt-dlp",
             ...root._cookieArgs,
             "--flat-playlist",
             "--no-warnings",
@@ -1964,7 +1865,7 @@ print("")
         property var items: []
         property string requestVideoId: ""
         property bool requestUsedFallback: false
-        command: [root._ytDlpRunner,
+        command: [Directories.inir, "__yt-dlp",
             ...root._cookieArgs,
             "--flat-playlist",
             "--playlist-end", "25",
@@ -2047,29 +1948,19 @@ print("")
         }
     }
 
-    // Use a short, guaranteed-existing path for the mpv IPC socket to avoid unix socket length issues
-    property string ipcSocket: "/tmp/qs-ytmusic-mpv.sock"
-
-    Process {
-        id: _stopProc
-        command: ["/bin/sh", "-c", "rm -f " + root.ipcSocket]
-    }
-
-    // Kill any orphaned mpv instances that use our IPC socket.
-    // Handles processes that survived across inir restart or weren't cleaned up properly.
-    Process {
-        id: _killOrphanedMpvProc
-        command: ["/bin/sh", "-c", "pkill -f 'mpv.*qs-ytmusic-mpv\\.sock' 2>/dev/null; true"]
-    }
+    // Qt supplies a private user runtime directory even without XDG_RUNTIME_DIR.
+    // Distinct names prevent two shells or consecutive tracks sharing an IPC peer.
+    readonly property string _socketDirectory: FileUtils.trimFileProtocol(StandardPaths.writableLocation(StandardPaths.RuntimeLocation))
+    readonly property string _playerSession: "inir-ytmusic-p" + Quickshell.processId + "-t" + Date.now()
+    property int _playGeneration: 0
+    property string _playerName: ""
+    property string ipcSocket: ""
 
     function _stopMpv(): void {
-        // Use running=false (not signal) so Quickshell marks the Process as stopped.
-        // signal(15) sends SIGTERM but leaves running=true, so the next
-        // _playProc.running=true becomes a no-op and orphans the old mpv.
+        root._userInitiatedPlay = true
+        _playDelayTimer.stop()
+        root._mpvPlayer = null
         _playProc.running = false
-        // Belt-and-suspenders: kill any orphaned mpv instances using our IPC socket
-        _killOrphanedMpvProc.running = true
-        _stopProc.running = true // clean up IPC socket
     }
 
     Process {
@@ -2081,6 +1972,7 @@ print("")
             "--force-window=no",
             "--audio-display=no",
             "--input-ipc-server=" + root.ipcSocket,
+            "--audio-client-name=" + root._playerName,
             ...(root._loadMpvMprisExplicitly ? ["--script=/usr/lib/mpv-mpris/mpris.so"] : []),
             "--force-media-title=" + root.currentTitle + (root.currentArtist ? " - " + root.currentArtist : ""),
             "--metadata-codepage=utf-8",
@@ -2107,15 +1999,12 @@ print("")
         }
         command: {
             const args = _playProc._mpvArgs()
-            if (!root._playWithCookies || !root._hasCookieSession || !root._mpvCookiesFile) return args
-            // Copy and exec in one process lifecycle: mpv cannot start against a half-written jar,
-            // and Quickshell still supervises the final mpv process directly after shell `exec`.
-            return [
-                "/bin/sh", "-c",
-                "/usr/bin/install -Dm600 -- \"$1\" \"$2\" && shift 2 && exec \"$@\"",
-                "_", root._mpvCookiesFile, root._playbackCookiesFile,
+            if (!root._playWithCookies || !root._hasCookieSession || !root._mpvCookiesFile) return ShellExec.parentBoundArgs(args)
+            // The native helper copies the jar and execs mpv in the same supervised process.
+            return ShellExec.parentBoundArgs([
+                Directories.inir, "__media-with-cookies", root._mpvCookiesFile, root._playbackCookiesFile,
                 ...args
-            ]
+            ])
         }
         stderr: SplitParser {
             onRead: line => { _playProc._stderr += line + "\n" }
@@ -2140,6 +2029,9 @@ print("")
             root._log("[YtMusic] mpv exited. Code:", code, "userInitiated:", root._userInitiatedPlay, "stderr:", _stderr.substring(0, 500))
             root.loading = false
             root._mpvPlayer = null
+            if (root.ipcSocket) Quickshell.execDetached(["rm", "-f", "--", root.ipcSocket])
+            root.ipcSocket = ""
+            root._playerName = ""
             // Skip auto-advance if a user-initiated play is pending — the old mpv was killed
             // to make room for the new one, this exit is NOT a natural track end.
             if (root._userInitiatedPlay || root.currentVideoId === "") return
@@ -2154,8 +2046,7 @@ print("")
             }
             if (root._didTrackEndNaturally(code, _stderr) && !root._autoAdvanceTriggered) {
                 // Track ended naturally, advance according to playlist/queue/repeat state
-                root._autoAdvanceTriggered = true
-                root.playNext(true)
+                root._advanceAfterEnd()
             } else if (code !== 0 && code !== 9 && code !== 15 && code !== 143 && code !== 137) {
                 const hint = _stderr.trim().split("\n").slice(-2).join(" ").substring(0, 120)
                 root.error = Translation.tr("Playback failed") + (hint ? ": " + hint : "")
@@ -2166,7 +2057,7 @@ print("")
     Process {
         id: _ytPlaylistsProc
         property var results: []
-        command: [root._ytDlpRunner,
+        command: [Directories.inir, "__yt-dlp",
             ...root._cookieArgs,
             "--flat-playlist",
             "--no-warnings",
@@ -2201,7 +2092,7 @@ print("")
     Process {
         id: _importPlaylistProc
         property var items: []
-        command: [root._ytDlpRunner,
+        command: [Directories.inir, "__yt-dlp",
             ...root._cookieArgs,
             "--flat-playlist",
             "--no-warnings",
@@ -2240,13 +2131,21 @@ print("")
         }
     }
     
+    /// Direct YtMusic player control. Use these if you want to control YtMusic specifically, regardless of what other
+    /// players are active.
+    ///
+    /// ```kdl
+    /// Mod+M+Space { spawn "inir" "ytmusic" "playPause"; }
+    /// ```
     IpcHandler {
         target: "ytmusic"
 
+        /// Toggle YtMusic play/pause
         function playPause(): void {
             root.togglePlaying()
         }
         
+        /// Play next track in YtMusic
         function next(): void {
             if (!root.canGoNext)
                 return
@@ -2255,6 +2154,7 @@ print("")
                 GlobalStates.showMediaAction("next")
         }
         
+        /// Play previous track in YtMusic
         function previous(): void {
             if (!root.currentVideoId)
                 return
@@ -2263,6 +2163,7 @@ print("")
                 GlobalStates.showMediaAction("previous")
         }
         
+        /// Stop YtMusic playback
         function stop(): void {
             root.stop()
         }

@@ -61,20 +61,13 @@ extras_install_sddm_theme() {
     return 0
   fi
 
-  local sddm_script="${REPO_ROOT}/scripts/sddm/install-pixel-sddm.sh"
-  if [[ ! -f "$sddm_script" ]]; then
-    log_warning "ii-pixel-sddm install script not found, skipping"
-    return 0
-  fi
-
   tui_info "Setting up ii-pixel-sddm login theme..."
-  chmod +x "$sddm_script"
   [[ -n "$greeter_mode" ]] || greeter_mode="$(extras_sddm_greeter_mode "$auto_apply_mode")"
-  if ! INIR_SDDM_AUTO_APPLY="$auto_apply_mode" INIR_SDDM_ENABLE_SERVICE="$enable_service" INIR_SDDM_GREETER="$greeter_mode" bash "$sddm_script"; then
-    log_warning "ii-pixel-sddm setup failed — SDDM config may need manual update"
-    log_warning "Try: sudo bash ${sddm_script}"
-    return 1
-  fi
+  inir_native_cli sddm-theme "$REPO_ROOT" "$auto_apply_mode" "$enable_service" "$greeter_mode" && return 0
+  local rc=$?
+  log_warning "ii-pixel-sddm setup failed — SDDM config may need manual update"
+  log_warning "Try: inir cli sddm-theme \"${REPO_ROOT}\" $auto_apply_mode $enable_service $greeter_mode"
+  return "$rc"
 }
 
 # Install iNiR-Walls image assets into user's wallpapers directory.
@@ -86,8 +79,8 @@ extras_install_sddm_theme() {
 # - sets global EXTRAS_INIR_WALLS_FIRST_IMAGE to first copied/available image path (or empty)
 extras_install_inir_walls() {
   local walls_repo_url="https://github.com/snowarch/iNiR-Walls.git"
-  local walls_estimated_count=148
-  local walls_estimated_bytes=663709943
+  local walls_estimated_count=200
+  local walls_estimated_bytes=976905655
   local walls_estimated_mib
   walls_estimated_mib=$(awk "BEGIN { printf \"%.1f\", ${walls_estimated_bytes}/1024/1024 }")
 
@@ -103,51 +96,8 @@ extras_install_inir_walls() {
   user_wallpapers_dir="$(inir_get_user_wallpapers_dir)"
   mkdir -p "$user_wallpapers_dir"
 
-  local walls_tmp
-  walls_tmp="$(mktemp -d)"
-  local walls_repo_dir="${walls_tmp}/iNiR-Walls"
-  local first_image=""
-  EXTRAS_INIR_WALLS_FIRST_IMAGE=""
-
-  tui_info "Downloading iNiR-Walls repository (git progress below)..."
-  if git clone --depth 1 --progress "$walls_repo_url" "$walls_repo_dir"; then
-    local walls_scanned=0
-    local walls_copied=0
-
-    shopt -s nullglob globstar
-    for wall in "${walls_repo_dir}"/**/*.{jpg,jpeg,png,webp,avif}; do
-      [[ -f "$wall" ]] || continue
-      # iNiR-Walls generates a 640px WebP per wallpaper under images/thumbs/ for
-      # its gallery page. globstar swept those in as if they were wallpapers.
-      # They also share the exact basename of the image they preview, so the
-      # only thing keeping a thumbnail from landing on a real wallpaper here is
-      # that "images/<name>" happens to sort before "images/thumbs/<name>".
-      # Filtering by extension is not the fix: four wallpapers are genuinely
-      # WebP, one of them 8000x4500.
-      [[ "$wall" == */thumbs/* ]] && continue
-      walls_scanned=$((walls_scanned + 1))
-      local dest="${user_wallpapers_dir}/$(basename "$wall")"
-      if [[ ! -f "$dest" ]] || [[ ! -s "$dest" ]]; then
-        cp -f "$wall" "$dest"
-        walls_copied=$((walls_copied + 1))
-      fi
-      if [[ -z "$first_image" && -f "$dest" && -s "$dest" ]]; then
-        first_image="$dest"
-      fi
-    done
-    shopt -u nullglob globstar
-
-    if [[ "$walls_scanned" -gt 0 ]]; then
-      log_success "iNiR-Walls synced (${walls_scanned} images scanned, ${walls_copied} new copied)"
-    else
-      log_warning "No wallpapers found in iNiR-Walls repository"
-    fi
-  else
+  EXTRAS_INIR_WALLS_FIRST_IMAGE="$(inir_native_cli setup-assets walls "$walls_repo_url" "$user_wallpapers_dir")" ||
     log_warning "Failed to download iNiR-Walls, continuing"
-  fi
-
-  rm -rf "$walls_tmp"
-  EXTRAS_INIR_WALLS_FIRST_IMAGE="$first_image"
   return 0
 }
 
@@ -163,41 +113,7 @@ extras_install_yamis_icons() {
   local theme_name="yet-another-monochrome-icon-set"
   local dest="${HOME}/.local/share/icons/${theme_name}"
 
-  if ! command -v git >/dev/null 2>&1; then
-    log_warning "Git is required to install YAMIS icons, skipping"
-    return 0
-  fi
-
-  mkdir -p "${HOME}/.local/share/icons"
-
-  if [[ -d "${dest}/.git" ]]; then
-    tui_info "Updating YAMIS monochrome icon theme..."
-    if git -C "$dest" pull --ff-only --quiet 2>/dev/null; then
-      log_success "YAMIS icons updated"
-    else
-      log_warning "YAMIS update had issues (non-fatal). Existing files kept."
-    fi
-    return 0
-  fi
-
-  if [[ -d "$dest" && ! -d "${dest}/.git" ]]; then
-    log_warning "YAMIS destination exists but is not a git checkout: ${dest}"
-    log_warning "Skipping to avoid clobbering manual install"
-    return 0
-  fi
-
-  tui_info "Installing YAMIS monochrome icon theme (~23 MiB, by dirn-typo)..."
-  if git clone --depth 1 --quiet "$repo_url" "$dest"; then
-    log_success "YAMIS icons installed at ${dest}"
-    log_info  "Switch to it via iNiR Settings → Appearance → Icon theme"
-    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-      gtk-update-icon-cache -q "$dest" 2>/dev/null || true
-    fi
-  else
-    log_warning "Failed to install YAMIS icons (network?), continuing"
-    rm -rf "$dest"
-  fi
-
+  inir_native_cli setup-assets yamis "$repo_url" "$dest" "${1:-install}" || log_warning "YAMIS installation failed, continuing"
   return 0
 }
 
@@ -207,7 +123,7 @@ extras_install_yamis_icons() {
 extras_refresh_yamis_icons_on_update() {
   local dest="${HOME}/.local/share/icons/yet-another-monochrome-icon-set"
   if [[ -d "${dest}/.git" ]]; then
-    extras_install_yamis_icons
+    extras_install_yamis_icons refresh
   fi
 }
 
@@ -223,117 +139,12 @@ extras_void_warp_state_file() {
   printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/inir/warp-provider.json"
 }
 
-extras_void_warp_release_info() {
-  local packages="" parsed=""
-  if [[ -n "${INIR_WARP_PACKAGES_FILE:-}" && -f "${INIR_WARP_PACKAGES_FILE}" ]]; then
-    packages="$(cat "$INIR_WARP_PACKAGES_FILE")"
-  elif command -v curl >/dev/null 2>&1; then
-    packages="$(curl -fsSL --max-time 15 "$INIR_WARP_PACKAGES_URL" 2>/dev/null || true)"
-  fi
-
-  if [[ -n "$packages" ]]; then
-    parsed="$(awk '
-      BEGIN { RS=""; FS="\n" }
-      {
-        pkg=""; version=""; filename=""; sha=""
-        for (i=1; i<=NF; i++) {
-          line=$i
-          if (line ~ /^Package: /)  { sub(/^Package: /, "", line); pkg=line }
-          if (line ~ /^Version: /)  { sub(/^Version: /, "", line); version=line }
-          if (line ~ /^Filename: /) { sub(/^Filename: /, "", line); filename=line }
-          if (line ~ /^SHA256: /)   { sub(/^SHA256: /, "", line); sha=line }
-        }
-        if (pkg == "cloudflare-warp" && version != "" && filename != "" && sha ~ /^[0-9a-fA-F]{64}$/) {
-          printf "%s\t%s\t%s\n", version, filename, sha
-          exit
-        }
-      }
-    ' <<<"$packages")"
-  fi
-
-  if [[ -n "$parsed" ]]; then
-    printf '%s\n' "$parsed"
-  else
-    printf '%s\t%s\t%s\n' \
-      "$INIR_WARP_FALLBACK_VERSION" "$INIR_WARP_FALLBACK_FILENAME" "$INIR_WARP_FALLBACK_SHA256"
-  fi
-}
-
-extras_void_warp_installed_version() {
-  command -v warp-cli >/dev/null 2>&1 || return 0
-  warp-cli --version 2>/dev/null | grep -oE '[0-9]+([.][0-9]+)+' | head -n1 || true
-}
-
-extras_version_ge() {
-  local left="$1" right="$2"
-  [[ -n "$left" && -n "$right" ]] || return 1
-  [[ "$left" == "$right" ]] && return 0
-  [[ "$(printf '%s\n%s\n' "$left" "$right" | sort -V | tail -n1)" == "$left" ]]
-}
-
 extras_void_warp_owned() {
   local state_file
   state_file="$(extras_void_warp_state_file)"
   [[ -f "$state_file" ]] && return 0
   [[ -x /usr/local/bin/warp-cli && -f /etc/sv/warp-svc/run ]] \
     && grep -Fq '# Managed by iNiR.' /etc/sv/warp-svc/run 2>/dev/null
-}
-
-extras_void_warp_write_state() {
-  local version="$1" filename="$2" sha256="$3"
-  local state_file state_dir
-  state_file="$(extras_void_warp_state_file)"
-  state_dir="$(dirname "$state_file")"
-  mkdir -p "$state_dir"
-  python3 - "$state_file" "$version" "$filename" "$sha256" <<'PY'
-import json, pathlib, sys
-path, version, filename, sha256 = sys.argv[1:]
-payload = {
-    "schema": 1,
-    "provider": "cloudflare-apt-metadata",
-    "version": version,
-    "filename": filename,
-    "sha256": sha256,
-}
-p = pathlib.Path(path)
-tmp = p.with_suffix(p.suffix + ".tmp")
-tmp.write_text(json.dumps(payload, indent=2) + "\n")
-tmp.replace(p)
-PY
-}
-
-extras_void_warp_install_prereqs() {
-  # warp-svc requires nft(8); Cloudflare declares nftables as a runtime dependency.
-  local required=(binutils dbus-libs libpcap nftables nss tpm2-tss)
-  local pending=() pkg
-  for pkg in "${required[@]}"; do
-    xbps-query -p pkgver "$pkg" >/dev/null 2>&1 || pending+=("$pkg")
-  done
-  (( ${#pending[@]} == 0 )) && return 0
-
-  local flags=(-S)
-  [[ "${ask:-true}" == true ]] || flags+=(-y)
-  tui_info "Installing Cloudflare WARP runtime prerequisites: ${pending[*]}"
-  pkg_sudo xbps-install "${flags[@]}" "${pending[@]}"
-}
-
-extras_void_warp_extract_payload() {
-  local archive="$1" payload_dir="$2" data_archive=""
-  data_archive="$(ar t "$archive" 2>/dev/null | grep '^data[.]tar[.]' | head -n1 || true)"
-  [[ -n "$data_archive" ]] || return 1
-  mkdir -p "$payload_dir" || return 1
-
-  local -a tar_flags=(-x)
-  case "$data_archive" in
-    *.tar.gz)  tar_flags=(-xz) ;;
-    *.tar.xz)  tar_flags=(-xJ) ;;
-    *.tar.bz2) tar_flags=(-xj) ;;
-    *.tar.zst) tar_flags=(--zstd -x) ;;
-    *.tar)     tar_flags=(-x) ;;
-    *) return 1 ;;
-  esac
-
-  ar p "$archive" "$data_archive" | tar "${tar_flags[@]}" -C "$payload_dir"
 }
 
 extras_install_void_warp() {
@@ -344,72 +155,13 @@ extras_install_void_warp() {
     log_warning "Cloudflare WARP extra is only provided by iNiR on Void Linux"
     return 1
   fi
-  if [[ "$(uname -m)" != x86_64 ]]; then
-    log_warning "Cloudflare WARP extra currently supports Void x86_64 only"
-    return 1
+  local rc=0
+  inir_native_cli void-warp "${1:-install}" "${ask:-true}" "$(extras_void_warp_state_file)" "${INIR_WARP_PACKAGES_FILE:-}" "$INIR_WARP_PACKAGES_URL" "$INIR_WARP_REPO_BASE_URL" "$INIR_WARP_FALLBACK_VERSION" "$INIR_WARP_FALLBACK_FILENAME" "$INIR_WARP_FALLBACK_SHA256" || rc=$?
+  if [[ $rc == 10 ]]; then
+    configure_void_warp_service
+    return $?
   fi
-  if ldd --version 2>&1 | grep -qi musl; then
-    log_warning "Cloudflare WARP's official Linux binary is glibc-only; Void musl is not supported"
-    return 1
-  fi
-
-  local version filename sha256
-  IFS=$'\t' read -r version filename sha256 < <(extras_void_warp_release_info)
-  if [[ -z "$version" || -z "$filename" || ! "$sha256" =~ ^[0-9a-fA-F]{64}$ ]]; then
-    log_warning "Could not resolve a verified Cloudflare WARP release"
-    return 1
-  fi
-
-  local installed_version
-  installed_version="$(extras_void_warp_installed_version)"
-  extras_void_warp_install_prereqs || return 1
-
-  if [[ -n "$installed_version" ]] && extras_version_ge "$installed_version" "$version"; then
-    if [[ "$installed_version" == "$version" ]]; then
-      log_success "Cloudflare WARP v${version} already installed"
-      if declare -F configure_void_warp_service >/dev/null 2>&1; then
-        configure_void_warp_service || return 1
-      fi
-      extras_void_warp_write_state "$installed_version" "$filename" "$sha256"
-    else
-      log_info "Installed Cloudflare WARP v${installed_version} is newer than provider metadata v${version}; keeping it"
-    fi
-    return 0
-  fi
-
-  local temp_dir archive payload_dir warp_cli warp_svc
-  temp_dir="$(mktemp -d)" || return 1
-  archive="$temp_dir/cloudflare-warp.deb"
-  payload_dir="$temp_dir/payload"
-  local url="${INIR_WARP_REPO_BASE_URL%/}/${filename#/}"
-
-  tui_info "Installing Cloudflare WARP v${version} from Cloudflare's verified upstream package..."
-  if ! curl -fsSL --retry 2 --max-time 120 -o "$archive" "$url" \
-      || ! printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c - >/dev/null \
-      || ! extras_void_warp_extract_payload "$archive" "$payload_dir" \
-      || ! warp_cli="$(find "$payload_dir" -type f -name warp-cli -print -quit)" \
-      || ! warp_svc="$(find "$payload_dir" -type f -name warp-svc -print -quit)" \
-      || [[ -z "$warp_cli" || -z "$warp_svc" ]] \
-      || ! pkg_sudo install -Dm755 "$warp_cli" /usr/local/bin/warp-cli \
-      || ! pkg_sudo install -Dm755 "$warp_svc" /usr/local/bin/warp-svc \
-      || ! /usr/local/bin/warp-cli --version 2>/dev/null | grep -Fq "$version"; then
-    rm -rf "$temp_dir"
-    log_warning "Cloudflare WARP v${version} installation failed; existing installation was left untouched where possible"
-    return 1
-  fi
-  rm -rf "$temp_dir"
-
-  if declare -F configure_void_warp_service >/dev/null 2>&1; then
-    configure_void_warp_service || return 1
-  fi
-  if command -v sv >/dev/null 2>&1 && [[ -L /var/service/warp-svc ]]; then
-    elevate sv restart /var/service/warp-svc >/dev/null 2>&1 || {
-      log_warning "Cloudflare WARP updated, but warp-svc could not be restarted automatically"
-      return 1
-    }
-  fi
-  extras_void_warp_write_state "$version" "$filename" "$sha256"
-  log_success "Cloudflare WARP v${version} installed"
+  return "$rc"
 }
 
 extras_refresh_void_warp_on_update() {
@@ -419,7 +171,7 @@ extras_refresh_void_warp_on_update() {
   fi
   [[ "${OS_GROUP_ID:-}" == void ]] || return 0
   extras_void_warp_owned || return 0
-  extras_install_void_warp
+  extras_install_void_warp refresh
 }
 
 # Resolve the latest inir-mascot release tag from the GitHub redirect
@@ -440,10 +192,8 @@ extras_mascot_release_base_url() {
   printf '%s\n' "${INIR_MASCOT_RELEASE_BASE_URL:-https://github.com/snowarch/inir-mascot/releases/latest/download}"
 }
 
-extras_mascot_helper() {
-  local shell_dir="${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/inir"
-  printf '%s\n' "${shell_dir}/scripts/lib/mascot-pack.py"
-}
+# Kira's art: flat inir-mascot-*.png|gif files from the art release; iNiR owns manifest.json and behaviour.
+EXTRAS_MASCOT_ASSET_RE='^inir-mascot-[a-z0-9]+(-[a-z0-9]+)*\.(png|gif)$'
 
 # Refresh an installed mascot pack during `./setup update`. Fresh installs
 # remain opt-in: update only acts when art or a prior install marker exists.
@@ -456,11 +206,8 @@ extras_refresh_mascot_pack_on_update() {
   local state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/inir"
   local state_file="${state_dir}/mascot-pack-state.json"
   local legacy_marker="${state_dir}/mascot-pack-version"
-  local helper
-  helper="$(extras_mascot_helper)"
 
   [[ -e "${shell_dir}/.git" ]] && return 0
-  [[ -x "$helper" || -f "$helper" ]] || return 0
 
   local count
   count=$(find "$dest" -maxdepth 1 -type f \( -name 'inir-mascot-*.png' -o -name 'inir-mascot-*.gif' \) 2>/dev/null | wc -l)
@@ -472,29 +219,7 @@ extras_refresh_mascot_pack_on_update() {
   latest="$(extras_mascot_latest_tag)"
   [[ -n "$latest" ]] || return 0
 
-  if [[ -f "$state_file" ]]; then
-    local state_json tree_json
-    state_json="$(python3 "$helper" state "$state_file" 2>/dev/null || true)"
-    tree_json="$(python3 "$helper" tree "$dest" 2>/dev/null || true)"
-    if [[ -n "$state_json" && -n "$tree_json" ]] \
-       && python3 - "$latest" "$state_json" "$tree_json" <<'PY'
-import json, sys
-latest, state_raw, tree_raw = sys.argv[1:]
-state = json.loads(state_raw)
-tree = json.loads(tree_raw)
-raise SystemExit(0 if (
-    state.get("tag") == latest
-    and state.get("asset_count") == tree.get("asset_count")
-    and state.get("asset_tree_sha256") == tree.get("asset_tree_sha256")
-) else 1)
-PY
-    then
-      return 0
-    fi
-  fi
-
-  tui_info "Mascot pack: verifying release ${latest} and repairing the installed art"
-  extras_install_mascot_pack "$latest"
+  inir_native_cli mascot-pack refresh "$dest" "$state_file" "$(extras_mascot_release_base_url)" "$latest" || true
 }
 
 # Optional mascot art pack: canonical art comes from snowarch/inir-mascot;
@@ -505,8 +230,6 @@ extras_install_mascot_pack() {
   local requested_tag="${1:-}"
   local shell_dir="${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/inir"
   local dest="${shell_dir}/assets/images/mascot"
-  local helper
-  helper="$(extras_mascot_helper)"
   local base_url
   base_url="$(extras_mascot_release_base_url)"
   local pack_url="${base_url}/inir-mascot-pack.tar.gz"
@@ -520,92 +243,45 @@ extras_install_mascot_pack() {
     log_warning "iNiR shell dir not found at ${shell_dir}, skipping mascot pack"
     return 0
   fi
-  if [[ ! -f "$helper" ]]; then
-    log_warning "Mascot pack verifier missing at ${helper}, skipping"
+  inir_native_cli mascot-pack install "$dest" "${XDG_STATE_HOME:-$HOME/.local/state}/inir/mascot-pack-state.json" "$base_url" "${requested_tag:-$(extras_mascot_latest_tag)}" || true
+}
+
+# Install or update iNiR Files via the pinned prebuilt tarball, and optionally set it as the default file manager.
+extras_install_inir_files() {
+  tui_info "iNiR Files: native QML + Rust file manager (~2.5 MiB prebuilt, auto-updated by 'inir update')."
+  if [[ "$(uname -m)" != "x86_64" ]]; then
+    log_warning "Prebuilt iNiR Files requires qs-rs (currently x86_64 only)."
     return 0
   fi
-  mkdir -p "$dest"
-
-  local tmp
-  tmp="$(mktemp -d)"
-  local archive="${tmp}/inir-mascot-pack.tar.gz"
-  local metadata="${tmp}/inir-mascot-pack.json"
-  local checksum="${tmp}/inir-mascot-pack.sha256"
-  local stage="${tmp}/stage"
-  local verified_json=""
-
-  if ! curl -fsSL --retry 2 -o "$archive" "$pack_url"; then
-    log_warning "Failed to download the mascot pack (network?), keeping current art"
-    rm -rf "$tmp"
-    return 0
+  if ! prebuilt_fetch; then
+    log_warning "Could not download iNiR Files."
+    return 1
   fi
+  prebuilt_activate
+  log_success "iNiR Files installed ($(readlink "$(_prebuilt_home)/files/current" 2>/dev/null || echo ready))"
 
-  local metadata_arg=()
-  if curl -fsSL --retry 1 -o "$metadata" "$metadata_url" 2>/dev/null; then
-    metadata_arg=(--metadata "$metadata")
-  elif curl -fsSL --retry 1 -o "$checksum" "$checksum_url" 2>/dev/null; then
-    local expected actual
-    expected="$(awk 'NR==1 {print $1}' "$checksum")"
-    actual="$(sha256sum "$archive" | awk '{print $1}')"
-    if [[ -z "$expected" || "$expected" != "$actual" ]]; then
-      log_warning "Mascot pack checksum mismatch, keeping current art"
-      rm -rf "$tmp"
-      return 0
+  local set_default="no"
+  if [[ -t 0 && -t 1 ]]; then
+    local choice
+    choice=$(tui_choose "Set iNiR Files as your default file manager?" \
+      "Yes (folders and browser 'Show in folder' open in iNiR Files)" \
+      "No (keep my current file manager; you can toggle this anytime in iNiR Files Settings)")
+    [[ "$choice" == Yes* ]] && set_default="yes"
+  fi
+  if [[ "$set_default" == "yes" ]]; then
+    local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+    local bin="${HOME}/.local/bin/inir-files"
+    [[ -x "$bin" ]] || bin="$(_prebuilt_home)/files/current/bin/inir-files"
+    mkdir -p "${data_home}/dbus-1/services"
+    printf '[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=%s --service\n' "$bin" \
+      > "${data_home}/dbus-1/services/org.freedesktop.FileManager1.service"
+    chmod 644 "${data_home}/dbus-1/services/org.freedesktop.FileManager1.service"
+    prebuilt_files_legacy_service
+    if command -v xdg-mime >/dev/null 2>&1; then
+      mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}"
+      xdg-mime default inir-files.desktop inode/directory || true
     fi
+    log_success "iNiR Files set as default file manager"
   fi
-
-  verified_json="$(python3 "$helper" verify "$archive" "$stage" "${metadata_arg[@]}" 2>/dev/null || true)"
-  if [[ -z "$verified_json" ]]; then
-    log_warning "Mascot pack validation failed, keeping current art"
-    rm -rf "$tmp"
-    return 0
-  fi
-
-  if ! rsync -a --delay-updates --delete-delay \
-      --include='inir-mascot-*.png' --include='inir-mascot-*.gif' --exclude='*' \
-      "${stage}/" "${dest}/"; then
-    log_warning "Failed to install the verified mascot pack, keeping the previous state marker"
-    rm -rf "$tmp"
-    return 0
-  fi
-
-  local installed_json
-  installed_json="$(python3 "$helper" tree "$dest" 2>/dev/null || true)"
-  if [[ -z "$installed_json" ]] \
-     || ! python3 - "$verified_json" "$installed_json" <<'PY'
-import json, sys
-verified, installed = map(json.loads, sys.argv[1:])
-raise SystemExit(0 if (
-    verified.get("asset_count") == installed.get("asset_count")
-    and verified.get("asset_tree_sha256") == installed.get("asset_tree_sha256")
-) else 1)
-PY
-  then
-    log_warning "Installed mascot tree did not match staging; it will be repaired on the next update"
-    rm -rf "$tmp"
-    return 0
-  fi
-
-  local tag
-  tag="$requested_tag"
-  [[ -n "$tag" ]] || tag="$(extras_mascot_latest_tag)"
-  [[ -n "$tag" ]] || tag="unknown"
-
-  local state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/inir"
-  local state_file="${state_dir}/mascot-pack-state.json"
-  local legacy_marker="${state_dir}/mascot-pack-version"
-  local count tree_hash archive_hash
-  IFS=$'\t' read -r count tree_hash archive_hash < <(
-    python3 - "$verified_json" <<'PY'
-import json, sys
-value = json.loads(sys.argv[1])
-print(value["asset_count"], value["asset_tree_sha256"], value["archive_sha256"], sep="\t")
-PY
-  )
-  python3 "$helper" write-state "$state_file" "$tag" "$count" "$tree_hash" "$archive_hash"
-  rm -f "$legacy_marker"
-
-  log_success "Mascot pack installed and verified (${count} assets in ${dest})"
-  rm -rf "$tmp"
   return 0
 }

@@ -12,7 +12,7 @@ import Quickshell
 Singleton {
     id: root
     property bool sloppySearch: Config.options?.search?.sloppy ?? false
-    property real scoreThreshold: 0.2
+    property real scoreThreshold: 0.65
     property var substitutions: ({
         // IDEs & Editors
         "code-url-handler": "visual-studio-code",
@@ -203,7 +203,7 @@ Singleton {
         const entries = Array.from(DesktopEntries.applications.values)
             .sort((a, b) => a.name.localeCompare(b.name))
         _cachedList = entries
-        _cachedPreppedNames = entries.map(a => ({ name: Fuzzy.prepare(`${a.name} `), entry: a }))
+        const names = []
         _cachedPreppedIcons = entries.map(a => ({ name: Fuzzy.prepare(`${a.icon} `), entry: a }))
 
         // Build reverse-lookup maps for matching toplevel appIds to desktop entries.
@@ -220,11 +220,13 @@ Singleton {
             }
 
             // Map by executable basename from the parsed command
+            let executable = ""
             const cmd = entry.command;
             if (cmd && cmd.length > 0) {
                 const execPath = cmd[0] ?? "";
                 const basename = execPath.split("/").pop().toLowerCase();
                 if (basename.length > 0 && !["bash", "sh", "env", "python", "python3", "java", "electron", "node"].includes(basename)) {
+                    executable = basename
                     ebMap[basename] = entry;
                     // Also try without common extensions (.appimage, .AppImage, etc.)
                     const noExt = basename.replace(/\.(appimage|app|bin|exe)$/i, "");
@@ -236,8 +238,11 @@ Singleton {
 
             // Map by desktop entry id stem (without .desktop suffix, and last segment of reverse-domain)
             const id = (entry.id ?? "").trim();
+            const stem = id.replace(/\.desktop$/, "").toLowerCase()
+            const fields = [entry.name, entry.unlocalizedName, executable, stem, stem.split(".").pop(),
+                entry.genericName, ...Array.from(entry.keywords ?? [])].map(value => String(value ?? "").trim().toLowerCase())
+            names.push({ entry, name: Fuzzy.prepare(`${entry.name} `), fields })
             if (id.length > 0) {
-                const stem = id.replace(/\.desktop$/, "").toLowerCase();
                 idMap[stem] = entry;
                 // Also index the last segment of reverse-domain IDs
                 // e.g., "it.mijorus.gearlever" → "gearlever"
@@ -250,73 +255,46 @@ Singleton {
                 }
             }
         }
+        _cachedPreppedNames = names
         _startupClassMap = scMap;
         _execBasenameMap = ebMap;
         _desktopIdStemMap = idMap;
     }
 
     function fuzzyQuery(search: string): var {
-        if (_cachedList.length === 0) return []
-        if (!search || search.trim() === "") return []
+        const query = search.trim().toLowerCase()
+        if (!query || !preppedNames.length) return []
 
-        const searchLower = search.toLowerCase().trim()
-
-        if (root.sloppySearch) {
-            // Levenshtein-based scoring
-            const results = _cachedList.map(obj => {
-                const nameLower = obj.name?.toLowerCase() ?? ""
-                let score = Levendist.computeScore(nameLower, searchLower)
-
-                // Boost for prefix match
-                if (nameLower.startsWith(searchLower)) {
-                    score += 0.3
-                }
-                // Boost for word boundary match
-                else if (nameLower.includes(" " + searchLower) || nameLower.includes("-" + searchLower)) {
-                    score += 0.15
-                }
-                // Boost for contains
-                else if (nameLower.includes(searchLower)) {
-                    score += 0.1
-                }
-
-                return { entry: obj, score: Math.min(1.0, score) }
-            }).filter(item => item.score > root.scoreThreshold)
-              .sort((a, b) => b.score - a.score)
-
-            return results.map(item => root._decorateEntry(item.entry))
+        // Match each app once. A literal match always beats an edit-distance guess,
+        // even when the desktop translates the label or appends a description.
+        const matches = []
+        for (const item of preppedNames) {
+            let best = 0
+            for (let i = 0; i < item.fields.length; ++i) {
+                const field = item.fields[i]
+                const at = field.indexOf(query)
+                if (at < 0) continue
+                const tier = field === query ? 4 : at === 0 ? 3 : /[ ._-]/.test(field[at - 1]) ? 2 : 1
+                best = Math.max(best, tier * 10 - Math.min(i, 6))
+            }
+            if (best) matches.push({ entry: item.entry, score: best })
         }
-
-        // Hybrid approach: combine fuzzysort with smart scoring
-        const fuzzyResults = Fuzzy.go(search, preppedNames, {
-            all: true,
-            key: "name",
-            threshold: -10000 // Get all results, we'll filter ourselves
-        })
-
-        // Score and sort results
-        const scoredResults = fuzzyResults.map(r => {
-            const entry = r.obj.entry
-            const nameLower = entry.name?.toLowerCase() ?? ""
-            let score = r.score
-
-            // Significant boost for exact prefix match
-            if (nameLower.startsWith(searchLower)) {
-                score += 50000
+        if (!matches.length && !root.sloppySearch) {
+            return Fuzzy.go(query, preppedNames, { key: "name", threshold: -10000 })
+                .map(result => root._decorateEntry(result.obj.entry))
+        }
+        if (!matches.length && query.length >= 3 && query.length <= 64) {
+            const tolerance = Math.max(1, Math.floor(query.length / 4))
+            for (const item of preppedNames) {
+                let score = 0
+                for (const field of new Set(item.fields.slice(0, 5))) {
+                    if (field && Math.abs(field.length - query.length) <= tolerance)
+                        score = Math.max(score, Levendist.computeScore(field, query))
+                }
+                if (score >= root.scoreThreshold) matches.push({ entry: item.entry, score })
             }
-            // Boost for word start match
-            else if (nameLower.includes(" " + searchLower) || nameLower.includes("-" + searchLower)) {
-                score += 20000
-            }
-            // Small boost for substring match
-            else if (nameLower.includes(searchLower)) {
-                score += 10000
-            }
-
-            return { entry, score }
-        }).sort((a, b) => b.score - a.score)
-
-        return scoredResults.map(item => root._decorateEntry(item.entry))
+        }
+        return matches.sort((a, b) => b.score - a.score).map(item => root._decorateEntry(item.entry))
     }
 
     function _decorateEntry(entry): var {
@@ -366,7 +344,7 @@ Singleton {
                 ? [command[0], "--qt5", ...command.slice(1)]
                 : command
             const launchCommand = (executable === "gparted" || isVentoyGui)
-                ? [Quickshell.shellPath("scripts/launch-privileged-gui.sh"), ...graphicalCommand]
+                ? [Directories.inir, "__launch-privileged-gui", ...graphicalCommand]
                 : graphicalCommand
             ShellExec.execDetachedArgs(launchCommand,
                 displayName.length > 0 ? `Launch ${displayName}` : "",
@@ -494,8 +472,10 @@ Singleton {
         }
 
         // 5. Token overlap scoring as last resort — extract meaningful tokens from the appId
-        //    and score against all desktop entries' names, ids, and exec basenames
-        const tokens = stripped.replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(t => t.length > 2);
+        //    and score against all desktop entries' names, ids, and exec basenames.
+        //    Extension tokens (exe etc.) must not take part: "ZenlessZoneZero.exe" would otherwise
+        //    match any entry whose name carries ".exe" and mislabel game streams.
+        const tokens = stripped.replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(t => t.length > 2 && !["exe", "bin", "so", "msi", "dll"].includes(t));
         if (tokens.length > 0) {
             let bestEntry = null;
             let bestScore = 0;
@@ -541,14 +521,11 @@ Singleton {
     // leave every window's identity untouched. The configured desktopId is
     // intentionally not resolved during parsing: desktop entries can load
     // after the first window event.
-    property var _identityRules: []
-    property var _identityRulesKey: null
+    // A pure parse bound to the config: nothing is written while a binding
+    // evaluates resolveWindowIdentity().
+    readonly property var _identityRules: root._parseIdentityRules(Config.options?.windows?.appIdentityRules ?? [])
 
-    function _parseIdentityRules(): var {
-        const rules = Config.options?.windows?.appIdentityRules ?? []
-        const key = JSON.stringify(rules)
-        if (root._identityRulesKey === key)
-            return root._identityRules
+    function _parseIdentityRules(rules): var {
         const parsed = []
         for (const rule of rules) {
             if (!rule || typeof rule !== "object") continue
@@ -571,8 +548,6 @@ Singleton {
             if (!valid) continue
             parsed.push({ appIdRe: appIdRe, titleRe: titleRe, desktopId: desktopId })
         }
-        root._identityRules = parsed
-        root._identityRulesKey = key
         return parsed
     }
 
@@ -582,7 +557,7 @@ Singleton {
     function resolveWindowIdentity(toplevel): string {
         const appId = String(toplevel?.appId ?? toplevel?.app_id ?? "")
         if (appId.length === 0) return appId
-        const rules = root._parseIdentityRules()
+        const rules = root._identityRules
         if (rules.length === 0) return appId
         const title = String(toplevel?.title ?? "")
         for (const rule of rules) {
@@ -677,27 +652,68 @@ Singleton {
         }
 
 
-        // Give up
-        return str;
+        // Give up: an unknown id is not an icon name, the provider would only warn and paint its checkerboard
+        return "";
     }
 
     // Returns a ready-to-use icon source (handles both icon names and absolute paths)
     function getIconSource(str, fallback): string {
-        fallback = fallback ?? "image-missing"
-        const icon = guessIcon(str);
-        // Absolute path - return as file:// URL
-        if (icon.startsWith("/")) {
-            return "file://" + icon;
+        return root.iconSource([guessIcon(str)], fallback);
+    }
+
+    // The source an app's icon draws from: the first candidate (an icon name or a path) the icon theme or the disk has,
+    // then the fallback, then the generic app icon, else "" for the caller's own glyph. Never a name the theme lacks:
+    // Quickshell hands those to Qt's provider, which paints its magenta and black checkerboard. A pin whose app was
+    // gone did that, because callers passed the app's name as the "fallback icon".
+    function iconSource(candidates, fallback): string {
+        const list = (Array.isArray(candidates) ? candidates : [candidates]).concat([fallback, "application-x-executable"]);
+        for (const raw of list) {
+            const icon = String(raw ?? "");
+            if (!icon.length || icon.includes("image-missing")) continue;
+            if (icon.startsWith("/") || icon.startsWith("file://")) return root.resolveIcon(icon, "");
+            if (root.iconExists(icon)) return Quickshell.iconPath(icon);
         }
-        // Icon name - resolve via theme
-        return Quickshell.iconPath(icon, fallback);
+        return "";
+    }
+
+    // The name people know an app by. AppImage launchers carry their version in Name ("limusic (1.2.0)"); the
+    // version is not the app's name.
+    function cleanAppName(name): string {
+        return String(name ?? "").replace(/\s*[(\[]v?\d+(\.\d+)+[^)\]]*[)\]]\s*$/i, "").trim();
+    }
+    function appName(appId): string {
+        const id = String(appId ?? "");
+        return root.cleanAppName(root.lookupDesktopEntry(id)?.name) || id;
+    }
+
+    // Which app an id names, wherever the shell lists one it was handed (a pin, a notification, a sound stream): the
+    // desktop entry the first hint matches, the name to show and an icon that draws. Without an entry the hint keeps
+    // its own name and only an icon the theme has under that exact name, never a fuzzy look-alike from another app.
+    function appIdentity(hints, fallbackIcon): var {
+        const list = (Array.isArray(hints) ? hints : [hints]).map(hint => String(hint ?? "").trim()).filter(hint => hint.length > 0);
+        let entry = null;
+        for (const hint of list) {
+            entry = root.lookupDesktopEntry(hint);
+            if (entry) break;
+        }
+        const exact = [];
+        for (const hint of list) exact.push(hint, hint.toLowerCase(), root.getReverseDomainNameAppName(hint).toLowerCase());
+        return {
+            entry: entry,
+            installed: entry !== null,
+            // "appimagekit_71b8…-limusic" reads limusic; "org.gnome.Nautilus" reads Nautilus.
+            name: root.cleanAppName(entry?.name) || root.getReverseDomainNameAppName(String(list[0] ?? "").replace(/^appimagekit_[0-9a-f]+[-_]/i, "")),
+            icon: root.iconSource([entry?.icon ?? ""].concat(exact), fallbackIcon)
+        };
     }
 
     // Resolves an icon name/path directly (for when you already have the icon from a DesktopEntry)
     // Now handles broken absolute paths from Electron apps
+    // A name the theme lacks goes the way of iconSource (the fallback, then the generic app icon, else ""): handed to
+    // Quickshell as name?fallback it logged "Could not load icon" on every draw (Unity Hub's editor entry, 11-07).
     function resolveIcon(iconNameOrPath, fallback): string {
-        fallback = fallback ?? "image-missing"
-        if (!iconNameOrPath) return Quickshell.iconPath(fallback, "");
+        fallback = fallback ?? "application-x-executable"
+        if (!iconNameOrPath) return root.iconSource([], fallback);
         
         // Preserve absolute icon paths; only repair the duplicated Electron
         // resources segment that some apps expose.
@@ -711,7 +727,6 @@ Singleton {
             return iconNameOrPath.startsWith("file://") ? iconNameOrPath : "file://" + path;
         }
         
-        // Icon name - resolve via theme
-        return Quickshell.iconPath(iconNameOrPath, fallback);
+        return root.iconExists(iconNameOrPath) ? Quickshell.iconPath(iconNameOrPath) : root.iconSource([], fallback);
     }
 }

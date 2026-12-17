@@ -184,6 +184,32 @@ function print_void_info(){
 }
 
 ###############################################################################
+# AerynOS detection
+###############################################################################
+# AerynOS keeps /etc stateless: os-release may live only in /usr/lib, so both are read.
+os_release_id(){
+  local f
+  for f in /etc/os-release /usr/lib/os-release; do
+    [[ -s "$f" ]] || continue
+    sed -n 's/^ID="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$f" | head -n1
+    return 0
+  done
+}
+
+function print_aerynos_info(){
+  if [[ "$(os_release_id)" == aerynos ]] || [[ -x /usr/bin/moss && -d /.moss ]]; then
+    OS_GROUP_ID="aerynos"
+    OS_SPECIFIC_ID="aerynos"
+    OS_VERSION=$(sed -n 's/^VERSION_ID="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release /usr/lib/os-release 2>/dev/null | head -n1)
+    OS_PRETTY_NAME="AerynOS${OS_VERSION:+ $OS_VERSION}"
+
+    if ! ${quiet:-false}; then
+      echo -e "${STY_GREEN}Detected: AerynOS${STY_RST}"
+    fi
+  fi
+}
+
+###############################################################################
 # Gentoo detection
 ###############################################################################
 function print_gentoo_info(){
@@ -233,6 +259,7 @@ function print_alpine_info(){
 
 # Array of detection functions (order matters - more specific first)
 print_os_group_id_functions=(
+  print_aerynos_info
   print_arch_info
   print_fedora_info
   print_debian_info
@@ -253,12 +280,11 @@ detect_distro(){
   OS_VERSION=""
   OS_PRETTY_NAME=""
   
-  for fn in "${print_os_group_id_functions[@]}"; do
-    $fn
-    # Stop at first match
-    [[ -n "$OS_GROUP_ID" ]] && break
-  done
-  
+  _inir_native_distro || return $?
+  if ! ${quiet:-false} && [[ -n "$OS_GROUP_ID" ]]; then
+    printf 'Detected: %s (%s)\n' "$OS_PRETTY_NAME" "$OS_GROUP_ID"
+  fi
+
   if [[ -z "$OS_GROUP_ID" ]]; then
     echo -e "${STY_RED}Could not detect distribution.${STY_RST}"
     echo ""
@@ -268,6 +294,7 @@ detect_distro(){
     echo "  - Debian and derivatives (Ubuntu, Pop!_OS, Mint, elementary, Zorin, MX)"
     echo "  - openSUSE (Tumbleweed, Leap, MicroOS)"
     echo "  - Void Linux"
+    echo "  - AerynOS"
     echo "  - Gentoo"
     echo "  - NixOS (requires manual configuration)"
     echo "  - Alpine Linux"
@@ -279,10 +306,7 @@ detect_distro(){
     
     # Allow continuing with generic installer
     if ${ask:-true}; then
-      echo -e "${STY_YELLOW}Would you like to continue with manual dependency installation?${STY_RST}"
-      local choice
-      read -p "[y/N]: " choice
-      if [[ "$choice" =~ ^[yY]$ ]]; then
+      if tui_confirm "Continue and install the dependencies yourself?" "no"; then
         OS_GROUP_ID="generic"
         OS_SPECIFIC_ID="unknown"
         OS_PRETTY_NAME="Unknown Distribution"
@@ -300,15 +324,11 @@ detect_distro(){
 
 # Check if running on immutable/atomic distro
 is_immutable_distro() {
+  [[ "${OS_IMMUTABLE:-false}" != true ]] || return 0
   case "$OS_SPECIFIC_ID" in
     silverblue|kinoite|microos) return 0 ;;
     *) return 1 ;;
   esac
-}
-
-# Check if distro uses systemd
-uses_systemd() {
-  [[ -d /run/systemd/system ]]
 }
 
 # Get package manager for current distro
@@ -325,6 +345,7 @@ get_package_manager() {
     debian|ubuntu) echo "apt" ;;
     opensuse) echo "zypper" ;;
     void) echo "xbps" ;;
+    aerynos) echo "moss" ;;
     gentoo) echo "emerge" ;;
     nixos) echo "nix" ;;
     alpine) echo "apk" ;;
@@ -332,25 +353,16 @@ get_package_manager() {
   esac
 }
 
-# Check if AUR is available
-has_aur() {
-  [[ "$OS_GROUP_ID" == "arch" ]]
-}
-
-# Check if COPR is available
-has_copr() {
-  [[ "$OS_GROUP_ID" == "fedora" ]] && ! is_immutable_distro
-}
-
-# Print distro info summary
-print_distro_summary() {
-  echo ""
-  echo -e "${STY_CYAN}System Information:${STY_RST}"
-  echo "  Distribution: ${OS_PRETTY_NAME}"
-  echo "  Family: ${OS_GROUP_ID}"
-  echo "  Package Manager: $(get_package_manager)"
-  [[ -n "$OS_VERSION" ]] && echo "  Version: ${OS_VERSION}"
-  is_immutable_distro && echo "  Type: Immutable/Atomic"
-  uses_systemd && echo "  Init: systemd" || echo "  Init: other"
-  echo ""
+_inir_native_distro() {
+  local result
+  local -a fields
+  if result="$(inir_native_cli dependency-provider distro)"; then :; else return $?; fi
+  mapfile -t fields <<< "$result"
+  [[ ${#fields[@]} == 6 ]] || return 1
+  OS_GROUP_ID="${fields[0]}"
+  [[ "$OS_GROUP_ID" != unknown ]] || OS_GROUP_ID=""
+  OS_SPECIFIC_ID="${fields[1]}"
+  OS_VERSION="${fields[2]}"
+  OS_PRETTY_NAME="${fields[3]}"
+  OS_IMMUTABLE="${fields[5]}"
 }

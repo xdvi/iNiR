@@ -5,6 +5,7 @@ import Quickshell
 import Quickshell.Io
 
 import qs.modules.common
+import qs.modules.common.functions
 
 Singleton {
     id: root
@@ -21,7 +22,11 @@ Singleton {
     property string lastError: ""
     property int revision: 0
 
+    // Deferred: from inside availableChanged, `active` still reads the old value, and every host saw "off".
     function refresh(): void {
+        Qt.callLater(root.bump)
+    }
+    function bump(): void {
         root.revision++
     }
 
@@ -32,10 +37,7 @@ Singleton {
 
     Process {
         id: runnerProbeProc
-        command: [
-            "/usr/bin/bash", "-lc",
-            "command -v qml6 || command -v qml || { [ -x /usr/lib/qt6/bin/qml ] && printf '%s\\n' /usr/lib/qt6/bin/qml; }"
-        ]
+        command: [Directories.inir, "__web-wallpaper-runner"]
         stdout: StdioCollector { id: probeOut }
         stderr: StdioCollector { id: probeErr }
         onExited: exitCode => {
@@ -54,7 +56,7 @@ Singleton {
         id: hostProbeProc
         command: [
             root.runner,
-            Quickshell.shellPath("modules/background/WebWallpaperHost.qml"),
+            Quickshell.shellPath("modules/shared/background/WebWallpaperHost.qml"),
             "--", "--probe"
         ]
         stderr: StdioCollector { id: hostProbeErr }
@@ -74,8 +76,7 @@ Singleton {
             required property var modelData
 
             readonly property string screenName: modelData?.name ?? ""
-            readonly property string hostPath: Quickshell.shellPath("modules/background/WebWallpaperHost.qml")
-            readonly property string pidFile: "/tmp/quickshell/web-wallpaper-" + screenName.replace(/[^A-Za-z0-9_.-]/g, "_") + ".pid"
+            readonly property string hostPath: Quickshell.shellPath("modules/shared/background/WebWallpaperHost.qml")
             property bool wantStart: false
             property bool restarting: false
 
@@ -101,25 +102,7 @@ Singleton {
 
             Process {
                 id: stopProc
-                command: [
-                    "/usr/bin/bash", "-c",
-                    `pidfile="$1"; host="$2";
-                    if [ -r "$pidfile" ]; then
-                        pid=$(cat "$pidfile" 2>/dev/null || true)
-                        if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] \
-                                && tr '\\0' ' ' < "/proc/$pid/cmdline" | grep -Fq -- "$host"; then
-                            kill "$pid" 2>/dev/null || true
-                            i=0
-                            while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
-                                sleep 0.05
-                                i=$((i + 1))
-                            done
-                            kill -KILL "$pid" 2>/dev/null || true
-                        fi
-                    fi
-                    rm -f "$pidfile"`,
-                    "_", screenScope.pidFile, screenScope.hostPath
-                ]
+                command: [Directories.inir, "__web-wallpaper-stop", screenScope.hostPath, screenScope.screenName]
                 onExited: {
                     if (screenScope.wantStart)
                         restartTimer.restart()
@@ -143,36 +126,14 @@ Singleton {
 
             Process {
                 id: hostProc
-                command: [
-                    "/usr/bin/bash", "-c",
-                    `pidfile="$1"; shift;
-                    child=""
-                    cleanup() {
-                        if [ -n "$child" ]; then
-                            kill "$child" 2>/dev/null || true
-                            wait "$child" 2>/dev/null || true
-                        fi
-                        rm -f "$pidfile"
-                    }
-                    trap 'cleanup; exit 143' TERM INT HUP
-                    "$@" &
-                    child=$!
-                    mkdir -p "$(dirname "$pidfile")"
-                    printf '%s\\n' "$child" > "$pidfile"
-                    wait "$child"
-                    status=$?
-                    child=""
-                    rm -f "$pidfile"
-                    trap - TERM INT HUP
-                    exit "$status"`,
-                    "_", screenScope.pidFile,
+                command: ShellExec.parentBoundArgs([
                     root.runner,
                     screenScope.hostPath,
                     "--",
                     ...(root.interactive ? ["--interactive"] : []),
                     "--screen", screenScope.screenName,
                     root.source
-                ]
+                ])
                 stderr: StdioCollector { id: hostErr }
                 onExited: exitCode => {
                     if (screenScope.restarting || !root.active || !screenScope.wantStart || exitCode === 0)

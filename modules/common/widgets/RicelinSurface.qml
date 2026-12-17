@@ -10,10 +10,10 @@ import qs.services
 Item {
     id: root
 
-    property bool shadow: Config.options?.appearance?.island?.shadow ?? true
+    property bool shadow: Appearance.island?.shadow ?? true
     property real shadowOffset: 3
     property int shadowRadius: 16
-    property real radius: Config.options?.appearance?.island?.radius ?? 18
+    property real radius: Appearance.island?.radius ?? 18
     property real topLeftRadiusOverride: -1
     property real topRightRadiusOverride: -1
     property real bottomLeftRadiusOverride: -1
@@ -26,7 +26,7 @@ Item {
     property real glassScreenWidth: -1
     property real glassScreenHeight: -1
 
-    readonly property real fillOpacity: Config.options?.appearance?.island?.opacity ?? 1
+    readonly property real fillOpacity: Appearance.island?.opacity ?? 1
     readonly property real topLeftRadius: topLeftRadiusOverride >= 0 ? topLeftRadiusOverride : radius
     readonly property real topRightRadius: topRightRadiusOverride >= 0 ? topRightRadiusOverride : radius
     readonly property real bottomLeftRadius: bottomLeftRadiusOverride >= 0 ? bottomLeftRadiusOverride : radius
@@ -74,7 +74,7 @@ Item {
     readonly property string wallpaperUrl: WallpaperListener.wallpaperUrlForScreen(root._screen)
     readonly property string glassBackend: Appearance.blurBackendFor("islands", Appearance.blurTopology.roundedRectangle)
     readonly property bool editorialGlassActive: Appearance.editorialEverywhere && Appearance.editorial.glassActive
-    readonly property bool islandGlassRequested: (Config.options?.appearance?.island?.glass ?? true)
+    readonly property bool islandGlassRequested: (Appearance.island?.glass ?? true)
         && root.fillOpacity < 0.999
     readonly property bool glassRequested: root.editorialGlassActive || root.islandGlassRequested
     readonly property bool glassActive: root.visible
@@ -84,7 +84,7 @@ Item {
         && (root.glassBackend === "wallpaper"
             || (root.glassBackend === "compositor" && !root.nativeBlurActive))
     readonly property bool backdropReady: root.glassRequested
-        && (root.nativeBlurActive || (root.glassActive && glassWallpaper.status === Image.Ready))
+        && (root.nativeBlurActive || (root.glassActive && glassWallpaper.ready))
     readonly property real editorialFaceOpacity: root.editorialGlassActive && root.backdropReady
         ? Math.min(root.fillOpacity, Appearance.editorial.glassOpacity) : 1
     readonly property real editorialBackingOpacity: root.editorialGlassActive && root.backdropReady
@@ -112,31 +112,17 @@ Item {
             }
         }
 
-        Image {
+        WallpaperFrostView {
             id: glassWallpaper
             x: -root.effectiveScreenX
             y: -root.effectiveScreenY
             width: root._screenWidth
             height: root._screenHeight
-            visible: root.glassActive && status === Image.Ready
-            source: root.glassActive ? root.wallpaperUrl : ""
-            fillMode: Image.PreserveAspectCrop
-            cache: true
-            asynchronous: true
-            sourceSize.width: Math.round(root._screenWidth)
-            sourceSize.height: Math.round(root._screenHeight)
-
-            layer.enabled: root.glassActive
-            layer.effect: MultiEffect {
-                source: glassWallpaper
-                anchors.fill: source
-                saturation: root.editorialGlassActive ? 0.04 : 0.15
-                blurEnabled: true
-                blurMax: 64
-                blur: root.editorialGlassActive
-                    ? Appearance.editorial.glassBlur
-                    : (Config.options?.appearance?.island?.glassBlur ?? 1)
-            }
+            visible: root.glassActive
+            active: root.glassActive
+            wallpaperUrl: root.wallpaperUrl
+            blur: root.editorialGlassActive ? Appearance.editorial.glassBlur : (Appearance.island?.glassBlur ?? 1)
+            saturation: root.editorialGlassActive ? 0.04 : 0.15
         }
     }
 
@@ -162,7 +148,7 @@ Item {
             anchors.leftMargin: root.radius * 0.6
             anchors.rightMargin: root.radius * 0.6
             height: 1
-            visible: !Appearance.editorialEverywhere && (Config.options?.appearance?.island?.sheen ?? true)
+            visible: !Appearance.editorialEverywhere && (Appearance.island?.sheen ?? true)
             color: Qt.alpha(Appearance.colors.colOnLayer0, 0.07)
         }
     }

@@ -46,10 +46,53 @@ Singleton {
     // monitor. NiriService tracks `active_window_id` per workspace, which is the
     // correct per-output owner signal.
     readonly property bool hasVisibleFullscreenWindow: {
+        if (CompositorService.isJay) return hasFullscreenOnOutput("")
         if (!CompositorService.isNiri) return hasAnyFullscreenWindow
         return hasFullscreenOnOutput("")
     }
     
+    // Outputs whose desktop rests under a fullscreen window: its surface stays mapped with its last frame and draws
+    // nothing. It rests the moment the window covers it, so nothing Game mode turns off shows while the window grows,
+    // and draws again a beat after it leaves, once what Game mode turned off is back: the first picture seen on the
+    // way out is the last one seen on the way in.
+    readonly property string _coveredNow: {
+        if (CompositorService.isJay) return Quickshell.screens.map(screen => screen.name).filter(name => root.hasFullscreenOnOutput(name)).sort().join("\n")
+        if (!CompositorService.isNiri) return ""
+        return Object.keys(NiriService.outputs ?? {}).filter(name => root.hasFullscreenOnOutput(name)).sort().join("\n")
+    }
+    property var _resting: ({})
+    property bool _desktopDrawn: false
+    function _restCovered(): void {
+        const next = {}
+        for (const name of (root._coveredNow.length > 0 && root._desktopDrawn ? root._coveredNow.split("\n") : [])) next[name] = true
+        root._resting = next
+    }
+    on_CoveredNowChanged: {
+        const now = root._coveredNow.length > 0 ? root._coveredNow.split("\n") : []
+        if (Object.keys(root._resting).some(name => !now.includes(name))) wakeTimer.restart()
+        if (root._desktopDrawn && now.some(name => !root._resting[name])) {
+            const next = Object.assign({}, root._resting)
+            now.forEach(name => next[name] = true)
+            root._resting = next
+        }
+    }
+    Timer {
+        id: wakeTimer
+        interval: 300
+        onTriggered: root._restCovered()
+    }
+    Timer {
+        interval: 4000
+        running: true
+        onTriggered: {
+            root._desktopDrawn = true
+            root._restCovered()
+        }
+    }
+    function desktopRestsOn(outputName: string): bool {
+        return Boolean(root._resting[outputName])
+    }
+
     // Suppress niri reload toast briefly after GameMode changes
     property bool suppressNiriToast: false
 
@@ -65,15 +108,8 @@ Singleton {
     readonly property bool minimalMode: Config.options?.gameMode?.minimalMode ?? true
     readonly property bool visualizersSuppressed: active && disableVisualizers
     readonly property bool controlNiriAnimations: Config.options?.gameMode?.disableNiriAnimations ?? true
-    
-    // React to controlNiriAnimations changes while active
-    onControlNiriAnimationsChanged: {
-        if (active && CompositorService.isNiri) {
-            // When setting enabled AND gamemode active -> disable niri animations
-            // When setting disabled -> re-enable niri animations
-            setNiriAnimations(!active || !controlNiriAnimations)
-        }
-    }
+
+    onControlNiriAnimationsChanged: if (CompositorService.niriNative) niriAnimDebounce.restart()
 
     readonly property bool suppressNotifications: Config.options?.gameMode?.suppressNotifications ?? true
 
@@ -130,11 +166,21 @@ Singleton {
     readonly property string _stateFile: Quickshell.env("HOME") + "/.local/state/quickshell/user/gamemode_active"
 
     // IPC handler for external control
+    /// Performance mode for gaming. Auto-detects fullscreen apps and disables animations/effects. Can also be toggled
+    /// manually for those stubborn games that don't go fullscreen properly.
+    ///
+    /// ```kdl
+    /// Super+F12 { spawn "inir" "gamemode" "toggle"; }
+    /// ```
     IpcHandler {
         target: "gamemode"
+        /// Toggle gamemode on/off
         function toggle(): void { root.toggle() }
+        /// Force enable gamemode
         function activate(): void { root.activate() }
+        /// Force disable gamemode
         function deactivate(): void { root.deactivate() }
+        /// Print current gamemode state (e.g. `active (manual)`, `inactive (off)`)
         function status(): string {
             const state = root.active ? "active" : "inactive";
             const detail = root._manualActive ? "manual" : root.autoActivated ? "auto" : "off";
@@ -176,6 +222,11 @@ Singleton {
         if (!window) return false
         if (!CompositorService.isNiri) return false
 
+        // Umbriel, Rin and Hyprland supply an authoritative fullscreen flag.
+        // A maximized or borderless window can have the same dimensions as
+        // its output without entering fullscreen. Only Niri needs the
+        // geometry fallback.
+        if (CompositorService.toplevelIds) return window.is_fullscreen === true
         if (window.is_fullscreen === true) return true
 
         // Fallback: compare window size to output logical size
@@ -205,7 +256,8 @@ Singleton {
     // directly never fires on current niri (see above) — it silently reports
     // "no fullscreen" forever.
     function hasFullscreenOnOutput(outputName: string): bool {
-        if (!CompositorService.isNiri) return false
+        if (CompositorService.isJay) return CompositorService.jayTreeReady && CompositorService.jayWindows.some(w => w.visible && w.fullscreen && (!outputName || w.output === outputName))
+        if (!CompositorService.isNiri || !NiriService.modelReady) return false
         const windows = NiriService.liveWindows
         if (!Array.isArray(windows)) return false
 
@@ -230,7 +282,8 @@ Singleton {
 
     // Check if ANY window across all workspaces is fullscreen
     function checkAnyFullscreenWindow(): bool {
-        if (!CompositorService.isNiri) return false
+        if (CompositorService.isJay) return CompositorService.jayTreeReady && CompositorService.jayWindows.some(w => w.visible && w.fullscreen)
+        if (!CompositorService.isNiri || !NiriService.modelReady) return false
         const windows = NiriService.liveWindows
         if (!windows || !Array.isArray(windows)) return false
         
@@ -244,6 +297,8 @@ Singleton {
     FileView {
         id: stateReader
         path: root._stateFile
+        // No file yet is the usual case, handled in onLoadFailed.
+        printErrors: false
 
         onLoaded: {
             const content = stateReader.text()
@@ -264,7 +319,7 @@ Singleton {
     Process {
         id: saveProcess
         command: [
-            "/usr/bin/bash",
+            "bash",
             "-c",
             "mkdir -p ~/.local/state/quickshell/user\n" +
             "echo " + (root._manualActive ? "1" : "0") + " > " + root._stateFile
@@ -275,7 +330,7 @@ Singleton {
     // Initial setup
     Component.onCompleted: {
         root._log("[GameMode] Service starting...")
-        Quickshell.execDetached(["/usr/bin/mkdir", "-p", Quickshell.env("HOME") + "/.local/state/quickshell/user"])
+        Quickshell.execDetached(["mkdir", "-p", Quickshell.env("HOME") + "/.local/state/quickshell/user"])
         initTimer.restart()
     }
 
@@ -284,59 +339,52 @@ Singleton {
         interval: 200
         onTriggered: {
             root._loadState()
-            if (CompositorService.isNiri)
-                startupNiriSyncTimer.restart()
+            if (CompositorService.niriNative)
+                niriAnimDebounce.restart()
         }
     }
 
-    Timer {
-        id: startupNiriSyncTimer
-        interval: 900
-        repeat: false
-        onTriggered: {
-            if (!CompositorService.isNiri || !root.controlNiriAnimations)
-                return
-            const shouldEnable = !root.active
-            root._lastNiriAnimState = shouldEnable
-            root.setNiriAnimations(shouldEnable)
-        }
-    }
-
-    // Niri animations control — targets the modular animations file
-    readonly property string niriAnimationsPath: {
-        const configDir = (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config"))
-        const modularPath = configDir + "/niri/config.d/60-animations.kdl"
-        return modularPath
-    }
     readonly property string niriConfigPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/niri/config.kdl"
+    readonly property string niriAnimationsPath: niriConfigPath.slice(0, -"config.kdl".length) + "config.d/60-animations.kdl"
 
-    function setNiriAnimations(enabled) {
-        if (!controlNiriAnimations) return
+    function syncNiriAnimations(file: FileView): void {
+        const before = file.text()
+        let after = before.replace(/^[ \t]+off; \/\/ inir:game-mode\r?\n/m, "")
+        if (active && controlNiriAnimations) {
+            const block = /^(animations[ \t]*\{[ \t]*\r?\n(?:[ \t]*(?:\/\/[^\r\n]*)?\r?\n)*?)([ \t]+)(\/\/[ \t]*off[ \t]*)(\r?\n)([\s\S]*?)(?=^\})/m
+            after = after.replace(block, (body, start, indent, placeholder, newline, rest) => {
+                const userOff = rest.split("\n").some(line => line.startsWith(indent)
+                    && /^off[ \t]*(?:;|\/\/|\r?$)/.test(line.slice(indent.length)))
+                return userOff ? body : `${start}${indent}off; // inir:game-mode${newline}${indent}${placeholder}${newline}${rest}`
+            })
+        }
+        if (after === before) return
+        root.suppressNiriToast = true
+        suppressClearTimer.restart()
+        file.setText(after)
+    }
 
-        // Try modular file first, fall back to root config.kdl
-        const targetFile = niriAnimationsPath
-        const fallbackFile = niriConfigPath
-        const sedExpr = enabled
-            ? "sed -i '/^animations {/,/^}/ s/^\\([ \\t]*\\)off$/\\1\\/\\/off/'"
-            : "sed -i '/^animations {/,/^}/ s/^\\([ \\t]*\\)\\/\\/[ \\t]*off$/\\1off/'"
-
-        niriAnimProcess.command = [
-            "/usr/bin/bash",
-            "-c",
-            "if [ -f \"" + targetFile + "\" ]; then " + sedExpr + " \"" + targetFile + "\"; " +
-            "else " + sedExpr + " \"" + fallbackFile + "\"; fi\n" +
-            "/usr/bin/niri msg action reload-config"
-        ]
-        niriAnimProcess.running = true
+    FileView {
+        id: niriAnimationFile
+        printErrors: false
+        atomicWrites: true
+        blockWrites: true
+        watchChanges: root.active && root.controlNiriAnimations
+        onFileChanged: reload()
+        onLoaded: root.syncNiriAnimations(niriAnimationFile)
+        onSaveFailed: error => console.warn("[GameMode] Could not update Niri animations:", error)
     }
 
     Process {
-        id: niriAnimProcess
-        onExited: (code, status) => {
-            if (code === 0) {
-                root._log("[GameMode] Niri animations updated")
+        id: niriAnimationPathProbe
+        command: ["realpath", "-e", "--", root.niriAnimationsPath, root.niriConfigPath]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const path = text.split("\n", 1)[0]
+                if (!path) return
+                if (niriAnimationFile.path === path) niriAnimationFile.reload()
+                else niriAnimationFile.path = path
             }
-            suppressClearTimer.restart()
         }
     }
 
@@ -349,28 +397,16 @@ Singleton {
         }
     }
 
-    // Track last niri animation state to avoid redundant updates
-    property bool _lastNiriAnimState: true
-
-    // Debounce timer for niri animation changes
     Timer {
         id: niriAnimDebounce
         interval: 500
-        onTriggered: {
-            const shouldEnable = !root.active
-            if (shouldEnable !== root._lastNiriAnimState) {
-                root._lastNiriAnimState = shouldEnable
-                root.setNiriAnimations(shouldEnable)
-            }
-        }
+        onTriggered: if (CompositorService.niriNative) niriAnimationPathProbe.running = true
     }
 
     onActiveChanged: {
         root._log("[GameMode] Active:", active, "(manual:", _manualActive, "auto:", _reactiveAutoActive, ")")
-        if (CompositorService.isNiri && controlNiriAnimations) {
-            root.suppressNiriToast = true
+        if (CompositorService.niriNative && controlNiriAnimations)
             niriAnimDebounce.restart()
-        }
         if (root.discoverOverlayInstalled)
             discoverOverlayDebounce.restart()
     }

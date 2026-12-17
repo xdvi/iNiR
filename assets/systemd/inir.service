@@ -1,11 +1,13 @@
 [Unit]
 Description=iNiR shell
-# Niri owns the graphical-session environment.  Since niri.service is
-# Type=notify, ordering after it guarantees DISPLAY, WAYLAND_DISPLAY and
-# NIRI_SOCKET have already been published to the user manager before iNiR starts.
-PartOf=niri.service
-Requisite=niri.service
-After=niri.service
+# The compositor owns the graphical-session environment: Niri, Umbriel, Rin or
+# Hyprland, whichever the person logged into.  Niri and Umbriel are Type=notify
+# and Hyprland imports its environment before it starts hyprland-session.target,
+# so ordering after them guarantees DISPLAY, WAYLAND_DISPLAY and the compositor's
+# socket are already published to the user manager before iNiR starts.  Only a wants link
+# under one of them starts it ('inir service enable'); stopping it stops iNiR.
+PartOf=niri.service umbriel.service rin-session.target hyprland-session.target
+After=niri.service umbriel.service rin-session.target hyprland-session.target
 # Keep the StatusNotifier watcher ready before desktop autostart applications
 # register tray items.  Niri also orders itself before this target.
 Before=xdg-desktop-autostart.target
@@ -25,8 +27,10 @@ BusName=org.kde.StatusNotifierWatcher
 # QT_LOGGING_RULES suppresses noisy Qt/KF warnings.
 Environment=QT_SCALE_FACTOR=1
 Environment=QT_SCALE_FACTOR_ROUNDING_POLICY=RoundPreferFloor
-Environment=QT_LOGGING_RULES=quickshell.dbus.properties=false;qt.qml.settings.warning=false;qt.core.qsettings.warning=false;kf.xmlgui=false;kf.coreaddons=false;kf.config.core=false;kf.iconthemes=false;qt.qpa.wayland.textinput.warning=false
+Environment=QT_LOGGING_RULES=quickshell.dbus.properties=false;quickshell.dbus.objectmanager.warning=false;qt.qml.settings.warning=false;qt.core.qsettings.warning=false;kf.xmlgui=false;kf.coreaddons=false;kf.config.core=false;kf.iconthemes=false;qt.qpa.wayland.textinput.warning=false
 
+# Started by hand outside a session (a TTY, another desktop): skip, never a failure.
+ExecCondition=/bin/sh -c 'case ":$$XDG_CURRENT_DESKTOP:" in *:jay:*|*:Jay:*) timeout 5 jay pid >/dev/null 2>&1 ;; *) systemctl --user is-active --quiet niri.service || systemctl --user is-active --quiet umbriel.service || systemctl --user is-active --quiet rin-session.target || systemctl --user is-active --quiet hyprland-session.target ;; esac'
 ExecStart=/usr/bin/inir run --session
 SuccessExitStatus=143
 
@@ -42,14 +46,19 @@ KillSignal=SIGTERM
 # infinite crash loops — after 3 rapid failures systemd gives up.
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=15
+# A shell that does not leave in time is frozen. SIGABRT instead of SIGKILL makes qs-rs print
+# its native and QML stacks to the journal on the way out: the only trace a freeze leaves
+# (`inir service logs`). The exit path ends itself after 3 s, so 6 is a frozen one.
+TimeoutStopSec=6
+TimeoutStopFailureMode=abort
 
-# Disable coredumps and QS crash reports.  Unpatched Quickshell segfaults
-# on hot-reload (use-after-free in IpcHandlerRegistry — extensions freed
-# before root destruction).  Each coredump is 45-90 MB and QS crash reports
-# accumulate in ~/.cache/quickshell/crashes/.  See patches/quickshell/ for
-# the upstream fix.
+# Disable coredumps and QS crash reports. Stock Quickshell can segfault on
+# hot-reload (extensions freed before the root), each coredump is 45-90 MB and
+# its crash reports pile up in ~/.cache/quickshell/crashes/.
 LimitCORE=0
+# The shell holds an fd per process, watch, socket and texture source; the 1024 default ran out after a
+# long day of reloads and Wayland dropped the connection ("Too many open files").
+LimitNOFILE=65536
 Environment=QS_DISABLE_CRASH_HANDLER=1
 
 # Clean up stale Quickshell runtime entries (by-pid, by-id) left behind
@@ -62,5 +71,6 @@ ExecStopPost=-/usr/bin/inir cleanup-orphans
 IOSchedulingPriority=2
 
 # No [Install] section — wiring is managed by 'inir service enable' which
-# creates a compositor-specific wants link (e.g. niri.service.wants/) so
-# inir only starts under the correct compositor, not under KDE/GNOME/etc.
+# creates compositor-specific wants links (niri.service.wants/,
+# umbriel.service.wants/, hyprland-session.target.wants/) so inir only starts under a compositor it runs on,
+# not under KDE/GNOME/etc.

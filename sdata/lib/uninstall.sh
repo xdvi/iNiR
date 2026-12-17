@@ -6,6 +6,14 @@
 
 INIR_CONFIG_DIR="${DOTS_CORE_CONFDIR:-${XDG_CONFIG_HOME}/inir}"
 
+uninstall_native_files() {
+    local capability=uninstall-files
+    case "$1" in stop|remove|shared) capability=uninstall-cleanup ;; esac
+    inir_native_cli "$capability" "$1" "$HOME" "$XDG_CONFIG_HOME" "$INIR_CONFIG_DIR" \
+        "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "${XDG_DATA_HOME:-$HOME/.local/share}" \
+        "${XDG_BIN_HOME:-$HOME/.local/bin}" "${BACKUP_DIR:-$HOME/inir-backup}" "${@:2}"
+}
+
 ###############################################################################
 # Configuration - What iNiR installs/manages
 ###############################################################################
@@ -40,6 +48,8 @@ declare -A INIR_ONLY_PATHS=(
     ["${XDG_DATA_HOME}/applications/inir-settings.desktop"]="iNiR settings desktop entry"
     ["${XDG_DATA_HOME}/icons/hicolor/scalable/apps/inir.svg"]="iNiR launcher icon"
     ["${HOME}/.local/bin/sync-pixel-sddm.py"]="iNiR SDDM theme sync helper"
+    ["${XDG_CONFIG_HOME}/environment.d/inir.conf"]="iNiR session environment"
+    ["${XDG_DATA_HOME:-$HOME/.local/share}/inir"]="iNiR data (qs-rs, inir-accel, the inir command, plugins, yt-dlp, OCR models)"
 )
 
 # Shared configs - may be used by other apps or user customizations
@@ -55,7 +65,9 @@ declare -A SHARED_PATHS=(
     ["${XDG_CONFIG_HOME}/gtk-3.0/gtk.css"]="GTK3 custom styles||optional"
     ["${XDG_CONFIG_HOME}/gtk-4.0/gtk.css"]="GTK4 custom styles||optional"
     ["${XDG_CONFIG_HOME}/fontconfig/conf.d/90-inir-shell.conf"]="iNiR shell font rendering||inir_default"
+    ["${XDG_CONFIG_HOME}/fontconfig/conf.d/60-inir-void-font-aliases.conf"]="iNiR font aliases (Void)||inir_default"
     ["${XDG_DATA_HOME:-$HOME/.local/share}/color-schemes/Darkly.colors"]="Darkly color scheme||inir_default"
+    ["${XDG_DATA_HOME:-$HOME/.local/share}/color-schemes/iNiR-qtct.conf"]="qt5ct/qt6ct palette||inir_default"
 )
 
 # Quickshell state that may be shared with other quickshell configs
@@ -136,12 +148,6 @@ has_other_niri_usage() {
     [[ $niri_refs -gt 0 ]]
 }
 
-# Check if niri config has iNiR-specific content or is user-customized
-niri_config_is_inir_default() {
-    local config="${XDG_CONFIG_HOME}/niri/config.kdl"
-    [[ -f "$config" ]] && grep -qE 'spawn-at-startup "([^"]*/)?inir" "start"|spawn-at-startup "qs" "-c" "inir"|quickshell:iiBackdrop' "$config" 2>/dev/null
-}
-
 # Check if niri config has user customizations beyond iNiR defaults
 niri_config_has_user_customizations() {
     local config="${XDG_CONFIG_HOME}/niri/config.kdl"
@@ -191,25 +197,6 @@ config_was_user_modified() {
 parse_shared_path_meta() {
     local meta="$1"
     IFS='|' read -r SHARED_DESC SHARED_APP SHARED_LEVEL <<< "$meta"
-}
-
-# Check if an app is installed and might use a config
-app_uses_config() {
-    local path="$1"
-    local meta="${SHARED_PATHS[$path]}"
-    
-    parse_shared_path_meta "$meta"
-    
-    # If no app command specified, check by path pattern
-    if [[ -z "$SHARED_APP" ]]; then
-        case "$path" in
-            *gtk*) return 0 ;; # GTK is always present
-            *fontconfig*) return 0 ;; # fontconfig is always present
-            *) return 1 ;;
-        esac
-    fi
-    
-    command -v "$SHARED_APP" &>/dev/null
 }
 
 # Check if a package is used by other applications (reverse dependency check)
@@ -296,46 +283,7 @@ get_package_removal_safety() {
 ###############################################################################
 
 uninstall_stop_services() {
-    tui_info "Stopping iNiR services..."
-
-    local user_service_root="${XDG_CONFIG_HOME:-$HOME/.config}/service"
-    local service_dir
-    if command -v sv >/dev/null 2>&1; then
-        for service_dir in inir inir-xembedsniproxy inir-super-overview; do
-            [[ -d "$user_service_root/$service_dir" ]] || continue
-            sv down "$user_service_root/$service_dir" >/dev/null 2>&1 || true
-        done
-        if [[ -f "$user_service_root/ydotool/run" ]] \
-                && grep -q '^# Managed by iNiR\.' "$user_service_root/ydotool/run"; then
-            sv down "$user_service_root/ydotool" >/dev/null 2>&1 || true
-        fi
-    fi
-
-    # Stop quickshell inir config
-    local runtime_target="${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/inir"
-    qs -p "$runtime_target" kill 2>/dev/null || true
-
-    # Stop super daemon if running
-    if has_usable_systemd_user_manager; then
-        # Stop the service
-        systemctl --user stop inir.service 2>/dev/null || true
-        # Remove all wants links (compositor-specific and legacy graphical-session)
-        local _sd_user="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-        for _wd in "$_sd_user"/*.wants; do
-            [[ -d "$_wd" ]] || continue
-            rm -f "$_wd/inir.service" 2>/dev/null || true
-        done
-        # Also try legacy disable in case old [Install] symlinks exist
-        systemctl --user disable inir.service 2>/dev/null || true
-        systemctl --user reset-failed inir.service 2>/dev/null || true
-
-        if systemctl --user is-active inir-super-overview.service &>/dev/null; then
-            systemctl --user disable --now inir-super-overview.service 2>/dev/null || true
-        fi
-        systemctl --user reset-failed inir-super-overview.service 2>/dev/null || true
-    fi
-
-    tui_success "Services stopped"
+    uninstall_native_files stop
 }
 
 uninstall_reload_user_systemd() {
@@ -344,218 +292,24 @@ uninstall_reload_user_systemd() {
     fi
 }
 
-uninstall_backup_restorable_configs() {
-    local backup_dir="$1" target candidate rel destination
-
-    for target in "${!INIR_PREINSTALL_RESTORE_FILES[@]}"; do
-        for candidate in "$target" "$target.old"; do
-            [[ -e "$candidate" || -L "$candidate" ]] || continue
-            rel="${candidate#${XDG_CONFIG_HOME}/}"
-            destination="$backup_dir/shared-configs/$rel"
-            mkdir -p "$(dirname "$destination")"
-            cp -a -- "$candidate" "$destination"
-        done
-    done
-}
-
-uninstall_backup_shell_integration() {
-    local backup_dir="$1" profile destination
-    mkdir -p "$backup_dir/shell-integration"
-
-    for profile in "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.bashrc" \
-                   "$HOME/.zprofile" "$HOME/.zshrc"; do
-        [[ -f "$profile" ]] || continue
-        destination="$backup_dir/shell-integration/$(basename "$profile")"
-        cp -a -- "$profile" "$destination"
-    done
-
-    for profile in "${XDG_CONFIG_HOME}/fish/conf.d/inir-path.fish" \
-                   "${XDG_CONFIG_HOME}/fish/conf.d/inir-env.fish"; do
-        [[ -e "$profile" || -L "$profile" ]] || continue
-        destination="$backup_dir/shell-integration/$(basename "$profile")"
-        cp -a -- "$profile" "$destination"
-    done
-}
-
 uninstall_remove_shell_integration() {
-    local profile tmp changed=0
-
-    for profile in "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.bashrc" \
-                   "$HOME/.zprofile" "$HOME/.zshrc"; do
-        [[ -f "$profile" ]] || continue
-        tmp="${profile}.inir-uninstall.$$"
-        python3 - "$profile" > "$tmp" <<'PY'
-import re
-import sys
-
-text = open(sys.argv[1], encoding="utf-8").read()
-for start, end in (
-    ("iNiR launcher PATH", "end iNiR launcher PATH"),
-    ("iNiR environment", "end iNiR"),
-):
-    pattern = rf"(?ms)^[ \t]*# {re.escape(start)}[ \t]*$\n.*?^[ \t]*# {re.escape(end)}[ \t]*$\n?"
-    text = re.sub(pattern, "", text)
-sys.stdout.write(text)
-PY
-        if ! cmp -s "$profile" "$tmp"; then
-            mv "$tmp" "$profile"
-            ((changed++)) || true
-        else
-            rm -f "$tmp"
-        fi
-    done
-
-    for profile in "${XDG_CONFIG_HOME}/fish/conf.d/inir-path.fish" \
-                   "${XDG_CONFIG_HOME}/fish/conf.d/inir-env.fish"; do
-        if [[ -e "$profile" || -L "$profile" ]]; then
-            rm -f -- "$profile" || return 1
-            ((changed++)) || true
-        fi
-    done
-
-    if [[ "$changed" -gt 0 ]]; then
-        tui_success "Removed iNiR shell profile integration"
-    fi
-}
-
-uninstall_restore_backup_path() {
-    local relative="$1" target source
-    target="${XDG_CONFIG_HOME}/$relative"
-    source="${BACKUP_DIR}/.config/$relative"
-    [[ -e "$source" || -L "$source" ]] || return 1
-    mkdir -p "$(dirname "$target")"
-    rm -f -- "$target"
-    cp -a -- "$source" "$target"
+    uninstall_native_files shell-integration
 }
 
 uninstall_restore_preinstall_configs() {
-    local target old relative desc restored=0
-
-    echo ""
-    tui_section_start "Restoring pre-iNiR configs"
-    for target in "${!INIR_PREINSTALL_RESTORE_FILES[@]}"; do
-        old="$target.old"
-        relative="${target#${XDG_CONFIG_HOME}/}"
-        desc="${INIR_PREINSTALL_RESTORE_FILES[$target]}"
-
-        if [[ -e "$old" || -L "$old" ]]; then
-            mkdir -p "$(dirname "$target")"
-            rm -f -- "$target"
-            mv -- "$old" "$target"
-            echo -e "  ${STY_GREEN}✓${STY_RST} Restored: $desc"
-            ((restored++)) || true
-        elif [[ -e "${BACKUP_DIR}/.config/$relative" || -L "${BACKUP_DIR}/.config/$relative" ]]; then
-            uninstall_restore_backup_path "$relative"
-            echo -e "  ${STY_GREEN}✓${STY_RST} Restored from install backup: $desc"
-            ((restored++)) || true
-        fi
-    done
-
-    local kitty_theme="${XDG_CONFIG_HOME}/kitty/theme.conf"
-    local kitty_link="${XDG_CONFIG_HOME}/kitty/current-theme.conf"
-    if [[ -f "$kitty_theme" ]] && grep -Fq 'Auto-generated by ii wallpaper theming system' "$kitty_theme" 2>/dev/null; then
-        [[ -L "$kitty_link" && "$(readlink "$kitty_link" 2>/dev/null || true)" == "theme.conf" ]] && rm -f "$kitty_link"
-        rm -f "$kitty_theme"
-        uninstall_restore_backup_path "kitty/theme.conf" 2>/dev/null || true
-        uninstall_restore_backup_path "kitty/current-theme.conf" 2>/dev/null || true
-    fi
-
-    local foot_colors foot_colors_rel
-    for foot_colors_rel in "foot/inir-colors.ini" "foot/colors.ini"; do
-        foot_colors="${XDG_CONFIG_HOME}/${foot_colors_rel}"
-        if [[ -f "$foot_colors" ]] && grep -Fq 'Auto-generated by ii wallpaper theming system' "$foot_colors" 2>/dev/null; then
-            rm -f "$foot_colors"
-            uninstall_restore_backup_path "$foot_colors_rel" 2>/dev/null || true
-        fi
-    done
-
-    if [[ $restored -eq 0 ]]; then
-        tui_info "No pre-iNiR exact-file backups were found"
-    else
-        tui_success "Restored $restored pre-iNiR config(s)"
-    fi
-    [[ -d "$BACKUP_DIR" ]] && echo -e "  ${STY_FAINT}Original install backup: $BACKUP_DIR${STY_RST}"
-    tui_section_end
+    uninstall_native_files restore
 }
 
 uninstall_create_backup() {
-    local backup_dir="${HOME}/.local/share/inir-uninstall-backup-$(date +%Y%m%d-%H%M%S)"
-
-    tui_info "Creating backup before uninstall..." >&2
-    mkdir -p "$backup_dir"
-
-    # Backup iNiR-specific files
-    if [[ -d "${XDG_CONFIG_HOME}/quickshell/inir" ]]; then
-        cp -r "${XDG_CONFIG_HOME}/quickshell/inir" "$backup_dir/quickshell-inir"
-    fi
-
-    if [[ -d "${INIR_CONFIG_DIR}" ]]; then
-        cp -r "${INIR_CONFIG_DIR}" "$backup_dir/$(basename "$INIR_CONFIG_DIR")"
-    fi
-
-    # Backup niri config
-    if [[ -f "${XDG_CONFIG_HOME}/niri/config.kdl" ]]; then
-        cp "${XDG_CONFIG_HOME}/niri/config.kdl" "$backup_dir/"
-    fi
-
-    # Backup user state
-    if [[ -d "${XDG_STATE_HOME}/quickshell/user" ]]; then
-        cp -r "${XDG_STATE_HOME}/quickshell/user" "$backup_dir/quickshell-state"
-    fi
-
-    uninstall_backup_restorable_configs "$backup_dir"
-    uninstall_backup_shell_integration "$backup_dir"
-
-    tui_success "Backup created: $backup_dir" >&2
-    echo "$backup_dir"
+    uninstall_native_files backup
 }
 
 uninstall_remove_inir_only() {
-    local removed=0
-    local _start=$SECONDS
+    uninstall_native_files remove
+}
 
-    tui_info "Removing iNiR-exclusive files..."
-    echo ""
-
-    # Pre-count existing items for N/M progress display
-    local total=0
-    for path in "${!INIR_ONLY_PATHS[@]}"; do
-        local ep
-        ep=$(eval echo "$path")
-        [[ -e "$ep" ]] && ((total++))
-    done
-
-    if [[ $total -eq 0 ]]; then
-        echo -e "  ${STY_FAINT}Nothing to remove — already clean.${STY_RST}"
-    else
-        local idx=0
-        for path in "${!INIR_ONLY_PATHS[@]}"; do
-            local ep
-            ep=$(eval echo "$path")
-            local desc="${INIR_ONLY_PATHS[$path]}"
-
-            if [[ -d "$ep" ]]; then
-                ((idx++))
-                rm -rf "$ep"
-                echo -e "  ${STY_FAINT}[$idx/$total]${STY_RST} ${STY_RED}✗${STY_RST} Removed: $desc"
-                ((removed++))
-            elif [[ -f "$ep" ]]; then
-                ((idx++))
-                rm -f "$ep"
-                echo -e "  ${STY_FAINT}[$idx/$total]${STY_RST} ${STY_RED}✗${STY_RST} Removed: $desc"
-                ((removed++))
-            fi
-        done
-    fi
-
-    # Clean up empty quickshell directory only if no other configs exist
-    if ! has_other_quickshell_configs; then
-        rmdir "${XDG_CONFIG_HOME}/quickshell" 2>/dev/null || true
-    fi
-
-    echo ""
-    local _elapsed=$(( SECONDS - _start ))
-    tui_success "Removed $removed iNiR-exclusive item(s)  (${_elapsed}s)"
+uninstall_remove_shared() {
+    uninstall_native_files shared "$1"
 }
 
 uninstall_handle_shared_configs() {
@@ -575,7 +329,7 @@ uninstall_handle_shared_configs() {
 
     for path in "${!SHARED_PATHS[@]}"; do
         local ep
-        ep=$(eval echo "$path")
+        ep="$path"
         [[ ! -e "$ep" ]] && continue
 
         parse_shared_path_meta "${SHARED_PATHS[$path]}"
@@ -707,11 +461,7 @@ uninstall_handle_shared_configs() {
                 echo -e "    ${STY_YELLOW}⊘${STY_RST} Keeping"
                 ((kept++))
             else
-                if [[ -d "$ep" ]]; then
-                    rm -rf "$ep"
-                else
-                    rm -f "$ep"
-                fi
+                uninstall_remove_shared "$ep" || return 1
                 echo -e "    ${STY_RED}✗${STY_RST} Removed"
                 ((removed++))
             fi
@@ -726,7 +476,7 @@ uninstall_handle_shared_configs() {
             local reason="${_reason[$ep]}"
             local level="${_level[$ep]}"
             if [[ "$level" == "inir_default" ]]; then
-                [[ -d "$ep" ]] && rm -rf "$ep" || rm -f "$ep"
+                uninstall_remove_shared "$ep" || return 1
                 echo -e "  ${STY_RED}✗${STY_RST} Removed: $desc ($reason)"
                 ((removed++))
             else
@@ -753,7 +503,7 @@ uninstall_handle_quickshell_shared() {
         echo ""
         for path in "${!QUICKSHELL_SHARED[@]}"; do
             local ep
-            ep=$(eval echo "$path")
+            ep="$path"
             local desc="${QUICKSHELL_SHARED[$path]}"
             [[ -e "$ep" ]] && echo -e "  ${STY_YELLOW}⊘${STY_RST} Keeping: $desc"
         done
@@ -761,18 +511,20 @@ uninstall_handle_quickshell_shared() {
         echo -e "  ${STY_FAINT}No other Quickshell configs found.${STY_RST}"
         echo ""
 
-        if $ask && tui_confirm "  Remove Quickshell shared resources (venv, themes)?" "yes"; then
+        # Removing is the recommended answer, so -y takes it too.
+        if { $ask && tui_confirm "  Remove Quickshell shared resources (venv, themes)?" "yes"; } \
+            || { ! $ask && ${assume_yes:-false}; }; then
             local _removed=0
             for path in "${!QUICKSHELL_SHARED[@]}"; do
                 local ep
-                ep=$(eval echo "$path")
+                ep="$path"
                 local desc="${QUICKSHELL_SHARED[$path]}"
                 if [[ -d "$ep" ]]; then
-                    rm -rf "$ep"
+                    uninstall_remove_shared "$ep" || return 1
                     echo -e "  ${STY_RED}✗${STY_RST} Removed: $desc"
                     ((_removed++))
                 elif [[ -f "$ep" ]]; then
-                    rm -f "$ep"
+                    uninstall_remove_shared "$ep" || return 1
                     echo -e "  ${STY_RED}✗${STY_RST} Removed: $desc"
                     ((_removed++))
                 fi
@@ -785,7 +537,7 @@ uninstall_handle_quickshell_shared() {
         else
             for path in "${!QUICKSHELL_SHARED[@]}"; do
                 local ep
-                ep=$(eval echo "$path")
+                ep="$path"
                 local desc="${QUICKSHELL_SHARED[$path]}"
                 [[ -e "$ep" ]] && echo -e "  ${STY_YELLOW}⊘${STY_RST} Keeping: $desc"
             done
@@ -840,6 +592,9 @@ uninstall_show_manual_steps() {
         echo ""
         echo -e "  ${STY_CYAN}# Remove SDDM theme${STY_RST}"
         echo -e "  sudo rm -rf /usr/share/sddm/themes/ii-pixel"
+        if [[ -f /etc/tmpfiles.d/inir-sddm.conf ]]; then
+            echo -e "  sudo rm -rf /etc/tmpfiles.d/inir-sddm.conf /var/lib/inir/sddm"
+        fi
         echo ""
         echo -e "  ${STY_CYAN}# Remove SDDM theme config drop-in${STY_RST}"
         echo -e "  sudo rm -f /etc/sddm.conf.d/99-inir-theme.conf /etc/sddm.conf.d/inir-theme.conf"
@@ -982,6 +737,27 @@ uninstall_show_packages() {
                     echo ""
                 fi
                 ;;
+            aerynos)
+                # One name moss does not know fails the whole removal: only what moss installed goes there.
+                local moss_have=() home_built=() name
+                local installed_list
+                installed_list="$(moss pkg list --installed 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '{print $1}')"
+                for name in "${safe_to_remove[@]}" "${ask_before_remove[@]}"; do
+                    grep -qxF "$name" <<< "$installed_list" && moss_have+=("$name")
+                done
+                if [[ ${#moss_have[@]} -gt 0 ]]; then
+                    echo -e "  ${STY_YELLOW}# Check before removing:${STY_RST}"
+                    echo -e "  # sudo moss pkg remove ${moss_have[*]}"
+                    echo ""
+                fi
+                for name in "${XDG_DATA_HOME:-$HOME/.local/share}"/inir/providers/*; do
+                    [[ -f "$name" ]] && home_built+=("${name##*/}")
+                done
+                if [[ ${#home_built[@]} -gt 0 ]]; then
+                    echo -e "  ${STY_FAINT}# Built by iNiR into ~/.local (bin, lib, share): ${home_built[*]}${STY_RST}"
+                    echo ""
+                fi
+                ;;
             *)
                 echo -e "${STY_FAINT}Remove packages using your package manager.${STY_RST}"
                 echo -e "${STY_FAINT}Check ~/.cargo/bin and ~/go/bin for tools installed there.${STY_RST}"
@@ -998,6 +774,7 @@ uninstall_show_packages() {
 
     case "$distro" in
         void) echo -e "${STY_FAINT}Tip: Run 'xbps-query -X <package>' to see reverse dependencies.${STY_RST}" ;;
+        aerynos) echo -e "${STY_FAINT}Tip: Run 'moss pkg list --explicit' to see what you added yourself.${STY_RST}" ;;
         arch) echo -e "${STY_FAINT}Tip: Run 'pacman -Qi <package>' to inspect package dependencies.${STY_RST}" ;;
         debian|ubuntu) echo -e "${STY_FAINT}Tip: Run 'apt-cache rdepends <package>' to see reverse dependencies.${STY_RST}" ;;
         *) echo -e "${STY_FAINT}Review reverse dependencies with your package manager before removing shared tools.${STY_RST}" ;;
@@ -1109,23 +886,22 @@ run_uninstall() {
 
     # Create backup first
     local backup_dir
-    backup_dir=$(uninstall_create_backup)
+    if ! backup_dir=$(uninstall_create_backup) || [[ -z "$backup_dir" || ! -d "$backup_dir" ]]; then
+        tui_warn "Backup failed; nothing was removed."
+        return 1
+    fi
 
     # Stop services
-    uninstall_stop_services
+    uninstall_stop_services || return 1
 
-    # Remove iNiR-exclusive files (always safe)
-    uninstall_remove_inir_only
+    # Restore while the native CLI still exists. Keep the backup on any failure.
+    uninstall_restore_preinstall_configs || return 1
+    uninstall_remove_shell_integration || return 1
+
+    uninstall_handle_shared_configs || return 1
+    uninstall_handle_quickshell_shared || return 1
+    uninstall_remove_inir_only || return 1
     uninstall_reload_user_systemd
-
-    uninstall_restore_preinstall_configs
-    uninstall_remove_shell_integration || tui_warn "Could not fully remove shell profile integration"
-
-    # Handle shared configs (ask user)
-    uninstall_handle_shared_configs
-
-    # Handle quickshell shared resources
-    uninstall_handle_quickshell_shared
 
     # Show manual steps (interactive only — don't overwhelm non-interactive output)
     if $ask; then
@@ -1173,41 +949,3 @@ EOF
 ###############################################################################
 # Quick uninstall (non-interactive, safe defaults)
 ###############################################################################
-
-run_uninstall_quick() {
-    echo ""
-    tui_title "iNiR Quick Uninstall"
-    echo ""
-
-    echo -e "${STY_YELLOW}Quick uninstall will:${STY_RST}"
-    echo "  • Remove iNiR-exclusive files only"
-    echo "  • Keep all shared configs (Niri, themes, etc.)"
-    echo "  • Keep all system packages"
-    echo "  • Create a backup first"
-    echo ""
-
-    if ! tui_confirm "Continue?" "no"; then
-        echo "Cancelled."
-        return 0
-    fi
-
-    # Backup
-    local backup_dir
-    backup_dir=$(uninstall_create_backup)
-
-    # Stop services
-    uninstall_stop_services
-
-    # Remove only iNiR-exclusive files
-    ask=false  # Disable prompts for shared configs
-    uninstall_remove_inir_only
-    uninstall_reload_user_systemd
-    uninstall_restore_preinstall_configs
-    uninstall_remove_shell_integration || tui_warn "Could not fully remove shell profile integration"
-
-    echo ""
-    tui_success "iNiR removed. All shared configs and packages preserved."
-    echo ""
-    echo -e "${STY_CYAN}Backup:${STY_RST} $backup_dir"
-    echo ""
-}

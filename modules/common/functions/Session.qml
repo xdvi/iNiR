@@ -18,13 +18,7 @@ Singleton {
         id: _hibernateMonitorsOffTimer
         interval: 450
         repeat: false
-        onTriggered: {
-            if (CompositorService.isNiri) {
-                Quickshell.execDetached(["/usr/bin/niri", "msg", "action", "power-off-monitors"])
-            } else if (CompositorService.isHyprland) {
-                Quickshell.execDetached(["/usr/bin/hyprctl", "dispatch", "dpms", "off"])
-            }
-        }
+        onTriggered: CompositorService.powerOffMonitors()
     }
 
     Timer {
@@ -45,13 +39,9 @@ Singleton {
         }
     }
 
-    // systemd's loginctl has no power verbs; elogind's (Void) has them and spells -i as --ignore-inhibitors.
-    // /run/systemd/system exists only when systemd is init (sd_booted).
-    readonly property string powerActionScript:
-        'if [ -d /run/systemd/system ]; then exec systemctl "$@" -i; fi; exec loginctl --ignore-inhibitors "$@"'
-
+    // The native CLI chooses the power verbs of systemd or elogind.
     function powerAction(args: var): void {
-        Quickshell.execDetached(["/bin/sh", "-c", root.powerActionScript, "sh"].concat(args))
+        Quickshell.execDetached([Directories.inir, "__power", ...args])
     }
 
     function _parseLogin1Capability(text: string): string {
@@ -67,7 +57,7 @@ Singleton {
 
     function _notifyHibernateUnavailable(): void {
         Quickshell.execDetached([
-            "/usr/bin/notify-send",
+            "notify-send",
             Translation.tr("Hibernate unavailable"),
             Translation.tr("This system does not report hibernation support. Configure persistent swap and resume first."),
             "-u", "critical",
@@ -76,18 +66,8 @@ Singleton {
         ])
     }
 
-    function closeAllWindows() {
-        // Sólo tiene sentido en sesiones Hyprland; en Niri no hay HyprlandData
-        if (!CompositorService.isHyprland)
-            return;
-
-        HyprlandData.windowList.map(w => w.pid).forEach(pid => {
-            Quickshell.execDetached(["/usr/bin/kill", pid]);
-        });
-    }
-
     function lock() {
-        Quickshell.execDetached([Quickshell.shellPath("scripts/inir"), "lock", "activate"]);
+        ShellExec.ipc("lock", "activate");
     }
 
     function suspend() {
@@ -100,13 +80,7 @@ Singleton {
     }
 
     function logout() {
-        if (CompositorService.isNiri) {
-            NiriService.quit();
-            return;
-        }
-
-        closeAllWindows();
-        Quickshell.execDetached(["/usr/bin/pkill", "-i", "Hyprland"]);
+        NiriService.quit();
     }
 
     function launchTaskManager() {
@@ -126,17 +100,14 @@ Singleton {
     }
 
     function poweroff() {
-        closeAllWindows();
         powerAction(["poweroff"])
     }
 
     function reboot() {
-        closeAllWindows();
         powerAction(["reboot"])
     }
 
     function rebootToFirmware() {
-        closeAllWindows();
         powerAction(["reboot", "--firmware-setup"])
     }
 
@@ -153,7 +124,7 @@ Singleton {
     Process {
         id: detectHibernateCapability
         command: [
-            "/usr/bin/busctl", "--system", "call",
+            "busctl", "--system", "call",
             "org.freedesktop.login1",
             "/org/freedesktop/login1",
             "org.freedesktop.login1.Manager",

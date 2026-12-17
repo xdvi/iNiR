@@ -9,7 +9,7 @@ import qs.modules.common.functions
 import qs.services
 import Quickshell
 import Quickshell.Io
-import Quickshell.Hyprland
+import Quickshell.Wayland
 import QtQuick
 import "brightnessPolicy.js" as BrightnessPolicy
 
@@ -101,7 +101,7 @@ Singleton {
 
     function _queueWake(names): void {
         root._wakePendingOutputs = BrightnessPolicy.mergeOutputNames([], names)
-        root._enqueueNiri(BrightnessPolicy.niriPowerOnMonitorsArgs(), "wake")
+        root._enqueueNiri(BrightnessPolicy.niriPowerOnMonitorsArgs(CompositorService.compositor), "wake")
         root._tryWakeOutputs()
         if (root._wakePendingOutputs.length > 0)
             wakeRetryTimer.restart()
@@ -133,7 +133,7 @@ Singleton {
             root._sleepDisabledOutputs, connected, root.asleep)
         root._wakePendingOutputs = []
         root.asleep = true
-        const cmds = BrightnessPolicy.sleepCommandQueue(connected)
+        const cmds = BrightnessPolicy.sleepCommandQueue(connected, CompositorService.compositor)
         for (let i = 0; i < cmds.length; ++i)
             root._enqueueNiri(cmds[i], "sleep", "", true)
     }
@@ -141,7 +141,7 @@ Singleton {
     function _tryWakeOutputs(): void {
         const names = root._wakePendingOutputs
         for (let i = 0; i < names.length; ++i)
-            root._enqueueNiri(BrightnessPolicy.niriOutputOnArgs(names[i]), "wake", names[i])
+            root._enqueueNiri(BrightnessPolicy.niriOutputOnArgs(names[i], CompositorService.compositor), "wake", names[i])
     }
 
     function restoreAfterWake(): void {
@@ -221,12 +221,31 @@ Singleton {
     }
 
     function getMonitorForScreen(screen: ShellScreen): var {
-        return monitors.find(m => m.screen === screen);
+        if (!screen)
+            return null;
+        return monitors.find(m => m.screen === screen)
+            ?? monitors.find(m => m.screen?.name && m.screen.name === screen.name)
+            ?? null;
+    }
+
+    // Wheel and key steps from a surface. Its window may not know its screen yet (or
+    // ever, on a runtime that registers windows late), so the focused output answers.
+    function stepBrightness(screen: var, delta: real): void {
+        const monitor = root.getMonitorForScreen(screen) ?? root._focusedMonitor();
+        if (monitor)
+            monitor.setBrightness(Math.max(0, Math.min(1, monitor.brightness + delta)));
     }
 
     function _focusedMonitor(): var {
-        const focusedName = CompositorService.isNiri ? NiriService.currentOutput : Hyprland.focusedMonitor?.name;
+        const focusedName = NiriService.currentOutput;
         return monitors.find(m => focusedName === m.screen?.name) ?? null;
+    }
+
+    // The connector first: a compositor may give no model for an output (Umbriel sends "Unknown"), its name it always has.
+    function _ddcMatches(ddc, screen): bool {
+        const name = screen?.name ?? ""
+        if ((ddc.connector ?? "").length > 0 && name.length > 0) return ddc.connector === name
+        return (ddc.model ?? "").length > 0 && (screen?.model ?? "").includes(ddc.model)
     }
 
     function describe(m): string {
@@ -236,17 +255,13 @@ Singleton {
     }
 
     function increaseBrightness(): void {
-        const focusedName = CompositorService.isNiri ? NiriService.currentOutput : Hyprland.focusedMonitor?.name;
-        if (!focusedName) return;
-        const monitor = monitors.find(m => focusedName === m.screen.name);
+        const monitor = root._focusedMonitor();
         if (monitor)
             monitor.setBrightness(monitor.brightness + 0.05);
     }
 
     function decreaseBrightness(): void {
-        const focusedName = CompositorService.isNiri ? NiriService.currentOutput : Hyprland.focusedMonitor?.name;
-        if (!focusedName) return;
-        const monitor = monitors.find(m => focusedName === m.screen.name);
+        const monitor = root._focusedMonitor();
         if (monitor)
             monitor.setBrightness(monitor.brightness - 0.05);
     }
@@ -315,6 +330,7 @@ Singleton {
                     const lines = data.split("\n").map(l => l.trim());
                     root._ddcNext.push({
                         model: lines.find(l => l.startsWith("Monitor:")).split(":")[2],
+                        connector: (lines.find(l => l.startsWith("DRM connector:")) ?? "").split(":").pop().trim().replace(/^card\d+-/, ""),
                         busNum: lines.find(l => l.startsWith("I2C bus:")).split("/dev/i2c-")[1]
                     });
                 }
@@ -362,11 +378,11 @@ Singleton {
 
         required property ShellScreen screen
         readonly property bool isDdc: {
-            const match = root.ddcMonitors.find(m => screen?.model?.includes(m.model) && !root.monitors.slice(0, root.monitors.indexOf(this)).some(mon => mon.busNum === m.busNum));
+            const match = root.ddcMonitors.find(m => root._ddcMatches(m, screen) && !root.monitors.slice(0, root.monitors.indexOf(this)).some(mon => mon.busNum === m.busNum));
             return !!match;
         }
         readonly property string busNum: {
-            const match = root.ddcMonitors.find(m => screen?.model?.includes(m.model) && !root.monitors.slice(0, root.monitors.indexOf(this)).some(mon => mon.busNum === m.busNum));
+            const match = root.ddcMonitors.find(m => root._ddcMatches(m, screen) && !root.monitors.slice(0, root.monitors.indexOf(this)).some(mon => mon.busNum === m.busNum));
             return match?.busNum ?? "";
         }
         property int rawMaxBrightness: 100
@@ -455,8 +471,10 @@ Singleton {
                     if (Number.isFinite(resolved.rawMax))
                         monitor.rawMaxBrightness = resolved.rawMax
                     if (Number.isFinite(resolved.value)) {
-                        if (!resolved.restore)
+                        if (!resolved.restore) {
+                            monitor._wantedRaw = current
                             monitor._writtenRaw = current
+                        }
                         monitor.brightness = resolved.value
                         if (screenName && resolved.value >= 0.01)
                             root.lastValidBrightness[screenName] = resolved.value
@@ -558,8 +576,10 @@ Singleton {
                     monitor._writtenRaw = -1
                     if (++monitor._writeFailures <= 3)
                         ddcRetryTimer.restart()
-                    else
+                    else {
                         console.warn(`[Brightness] ${monitor.screen?.name ?? "?"}: could not set level ${monitor._writingRaw} (exit ${exitCode})`)
+                        monitor._wantedRaw = -1
+                    }
                     return
                 }
                 monitor._writeFailures = 0
@@ -580,7 +600,7 @@ Singleton {
         }
 
         function refresh(): void {
-            if (!monitor.ready || writeProc.running || monitor.writePending || readbackProc.running)
+            if (!monitor.ready || writeProc.running || monitor.writePending || readbackProc.running || readbackTimer.running)
                 return
             if (monitor.isDdc ? !busNum : root.backlightDevice.length === 0)
                 return
@@ -653,6 +673,13 @@ Singleton {
         // Division by 100 is to normalize to [0, 1]
         return (6.600135 + 216.360356 * Math.pow(Math.E, -0.0811129189 * x)) / 100.0;
     }
+    // qs-rs samples the screen in process (mean Rec. 709 luma of one capture, the number
+    // `grim | magick -colorspace Gray` gives); Quickshell keeps the grim pipeline.
+    readonly property bool inProcessLightness: SystemInfo.runtimeHas(["screencopy-luminance"])
+    function applyLightness(screen: var, lightness: real): void {
+        if (isNaN(lightness) || lightness < 0) return;
+        root.getMonitorForScreen(screen)?.setBrightnessMultiplier(root.brightnessMultiplierForLightness(lightness));
+    }
     Variants {
         model: Quickshell.screens
         Scope {
@@ -660,24 +687,9 @@ Singleton {
             required property var modelData
             property string screenName: modelData.name
             property string screenshotPath: `${root.screenshotDir}/screenshot-${screenName}.png`
+            readonly property bool antiFlashbangActive: (Config.options?.light?.antiFlashbang?.enable ?? false) && Appearance.m3colors.darkmode
             Connections {
-                enabled: (Config.options?.light?.antiFlashbang?.enable ?? false) && Appearance.m3colors.darkmode && CompositorService.isHyprland
-                target: CompositorService.isHyprland ? Hyprland : null
-                function onRawEvent(event) {
-                    if (["activewindowv2", "windowtitlev2"].includes(event.name)) {
-                        screenshotTimer.interval = root.contentSwitchDelay;
-                        screenshotTimer.restart();
-                    } else if (["workspacev2"].includes(event.name)) {
-                        screenshotTimer.interval = root.workspaceAnimationDelay;
-                        screenshotTimer.restart();
-                    }
-                }
-            }
-
-            // Niri support for anti-flashbang
-            Connections {
-                enabled: (Config.options?.light?.antiFlashbang?.enable ?? false) && Appearance.m3colors.darkmode && CompositorService.isNiri
-                target: CompositorService.isNiri ? NiriService : null
+                target: screenScope.antiFlashbangActive && CompositorService.isNiri ? NiriService : null
                 function onActiveWindowChanged() {
                     screenshotTimer.interval = root.contentSwitchDelay;
                     screenshotTimer.restart();
@@ -690,27 +702,45 @@ Singleton {
 
             Timer {
                 id: screenshotTimer
-                interval: 700 // This is what I have for a Hyprland ws anim
                 onTriggered: {
+                    if (sampler.item) {
+                        sampler.item.sample();
+                        return;
+                    }
                     screenshotProc.running = false;
                     screenshotProc.running = true;
                 }
             }
 
+            // One capture per sample, dropped as soon as it is read (no frame kept around).
+            LazyLoader {
+                id: sampler
+                active: root.inProcessLightness && screenScope.antiFlashbangActive
+                component: ScreencopyView {
+                    function sample(): void {
+                        captureSource = null;
+                        captureSource = screenScope.modelData;
+                    }
+                    onHasContentChanged: {
+                        if (!hasContent) return;
+                        root.applyLightness(screenScope.modelData, meanLuminance() * 100);
+                        captureSource = null;
+                    }
+                }
+            }
+
             Process {
                 id: screenshotProc
-                command: ["/usr/bin/bash", "-c", 
-                    `/usr/bin/mkdir -p '${StringUtils.shellSingleQuoteEscape(root.screenshotDir)}'`
-                    + ` && /usr/bin/grim -o '${StringUtils.shellSingleQuoteEscape(screenScope.screenName)}' -`
-                    + ` | /usr/bin/magick png:- -colorspace Gray -format "%[fx:mean*100]" info:`
+                command: ["bash", "-c", 
+                    `mkdir -p '${StringUtils.shellSingleQuoteEscape(root.screenshotDir)}'`
+                    + ` && grim -o '${StringUtils.shellSingleQuoteEscape(screenScope.screenName)}' -`
+                    + ` | magick png:- -colorspace Gray -format "%[fx:mean*100]" info:`
                 ]
                 stdout: StdioCollector {
                     id: lightnessCollector
                     onStreamFinished: {
                         // No cleanup needed - we pipe directly to magick without saving file
-                        const lightness = lightnessCollector.text
-                        const newMultiplier = root.brightnessMultiplierForLightness(parseFloat(lightness))
-                        Brightness.getMonitorForScreen(screenScope.modelData).setBrightnessMultiplier(newMultiplier)
+                        root.applyLightness(screenScope.modelData, parseFloat(lightnessCollector.text))
                     }
                 }
             }
@@ -719,21 +749,26 @@ Singleton {
 
     // External trigger points
 
+    /// Display brightness control.
     IpcHandler {
         target: "brightness"
 
+        /// Increase brightness
         function increment(): void {
             root.increaseBrightness();
         }
 
+        /// Decrease brightness
         function decrement(): void {
             root.decreaseBrightness();
         }
 
+        /// Re-read every output's level from the hardware (after the monitor's own buttons moved it)
         function refresh(): void {
             root.monitors.forEach(m => m.refresh())
         }
 
+        /// Set the focused output's brightness, the same path as the sliders; prints the result
         function set(percent: string): string {
             const value = Number(percent)
             const monitor = root._focusedMonitor()
@@ -743,33 +778,20 @@ Singleton {
             return root.describe(monitor)
         }
 
+        /// Each output: how it is driven (DDC bus or backlight), the shell's level and the last hardware level
+        /// written (`-1` until the first write)
         function status(): string {
             return root.monitors.map(m => root.describe(m)).join("\n")
         }
 
+        /// Turn every output off for sleep, keeping the level each one had
         function sleepBegin(): void {
             root.sleepBegin();
         }
 
+        /// Turn the outputs back on after sleep, each at its last level
         function restoreAfterWake(): void {
             root.restoreAfterWake();
-        }
-    }
-
-    Loader {
-        active: CompositorService.isHyprland
-        sourceComponent: Item {
-            GlobalShortcut {
-                name: "brightnessIncrease"
-                description: "Increase brightness"
-                onPressed: root.increaseBrightness()
-            }
-
-            GlobalShortcut {
-                name: "brightnessDecrease"
-                description: "Decrease brightness"
-                onPressed: root.decreaseBrightness()
-            }
         }
     }
 }

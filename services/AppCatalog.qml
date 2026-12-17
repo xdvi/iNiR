@@ -97,16 +97,7 @@ Singleton {
 
     Process {
         id: _detectPmProc
-        command: ["/usr/bin/bash", "-c",
-            "pm=unknown; " +
-            "command -v pacman &>/dev/null && pm=pacman; " +
-            "[ \"$pm\" = unknown ] && command -v xbps-query &>/dev/null && command -v xbps-install &>/dev/null && command -v xbps-remove &>/dev/null && pm=xbps; " +
-            "[ \"$pm\" = unknown ] && command -v apt &>/dev/null && pm=apt; " +
-            "[ \"$pm\" = unknown ] && command -v dnf &>/dev/null && pm=dnf; " +
-            "echo \"$pm\"; " +
-            "command -v flatpak &>/dev/null && echo flatpak || echo noflatpak; " +
-            "command -v yay &>/dev/null && echo yay || (command -v paru &>/dev/null && echo paru || echo noaur)"
-        ]
+        command: [Directories.inir, "__package-catalog", "detect"]
         stdout: SplitParser {
             splitMarker: ""
             onRead: data => { root._detectPmRaw += data }
@@ -131,29 +122,12 @@ Singleton {
         root.checkingInstalled = true
         root._installedRaw = ""
 
-        let cmd = ""
-        switch (root._detectedPm) {
-            case "pacman":
-                cmd = "pacman -Qq 2>/dev/null"
-                break
-            case "xbps":
-                cmd = "xbps-query -l 2>/dev/null | awk '$1 == \"ii\" {print $2}' | while IFS= read -r pkgver; do xbps-uhelper getpkgname \"$pkgver\"; done"
-                break
-            case "apt":
-                cmd = "dpkg --get-selections 2>/dev/null | grep -v deinstall | awk '{print $1}'"
-                break
-            case "dnf":
-                cmd = "rpm -qa --qf '%{NAME}\\n' 2>/dev/null"
-                break
-            default:
-                root.checkingInstalled = false
-                return
+        if (root._detectedPm === "unknown") {
+            root.checkingInstalled = false
+            return
         }
-        // Also check flatpak if available
-        if (root._flatpakAvailable) {
-            cmd += "; echo '---FLATPAK---'; flatpak list --app --columns=application 2>/dev/null"
-        }
-        _installedProc.command = ["/usr/bin/bash", "-c", cmd]
+        _installedProc.command = [Directories.inir, "__package-catalog", "installed", root._detectedPm,
+            root._flatpakAvailable ? "flatpak" : "noflatpak"]
         _installedProc.running = true
     }
 
@@ -194,6 +168,7 @@ Singleton {
                 if (targets.xbps && installedSet.has(targets.xbps)) found = true
                 if (targets.apt && installedSet.has(targets.apt)) found = true
                 if (targets.dnf && installedSet.has(targets.dnf)) found = true
+                if (targets.moss && installedSet.has(targets.moss)) found = true
                 if (targets.flatpak && installedSet.has(targets.flatpak)) found = true
 
                 result[app.id] = found
@@ -211,8 +186,8 @@ Singleton {
         return configured
     }
 
-    function _runTerminalScript(script: string, args): void {
-        const command = ["/usr/bin/bash", "-lc", script + "\nprintf \"\\nPress Enter to close...\"\nread", "bash", ...(args ?? [])]
+    function _runTerminalAction(action: string, manager: string, pkg: string): void {
+        const command = [Directories.inir, "__package-terminal", action, manager, pkg]
         const terminal = root._safeTerminal()
         if (terminal === "wezterm") {
             ShellExec.execDetachedArgs([terminal, "start", "--always-new-process", "--", ...command], "Run catalog action")
@@ -231,6 +206,7 @@ Singleton {
         if (pm === "xbps" && targets.xbps) return { pm: "xbps", pkg: targets.xbps }
         if (pm === "apt" && targets.apt) return { pm: "apt", pkg: targets.apt }
         if (pm === "dnf" && targets.dnf) return { pm: "dnf", pkg: targets.dnf }
+        if (pm === "moss" && targets.moss) return { pm: "moss", pkg: targets.moss }
 
         // Flatpak fallback
         if (root._flatpakAvailable && targets.flatpak) return { pm: "flatpak", pkg: targets.flatpak }
@@ -247,47 +223,19 @@ Singleton {
 
         const target = root._getInstallTarget(app)
         if (!target) {
-            Quickshell.execDetached(["/usr/bin/notify-send",
+            Quickshell.execDetached(["notify-send",
                 Translation.tr("Software"),
                 Translation.tr("No package available for your system"),
                 "-a", "iNiR"])
             return false
         }
 
-        let script = ""
-        switch (target.pm) {
-            case "pacman":
-                script = 'sudo pacman -S -- "$1"'
-                break
-            case "xbps":
-                script = 'sudo xbps-install -S -- "$1"'
-                break
-            case "yay":
-                script = 'yay -S -- "$1"'
-                break
-            case "paru":
-                script = 'paru -S -- "$1"'
-                break
-            case "apt":
-                script = 'sudo apt install -- "$1"'
-                break
-            case "dnf":
-                script = 'sudo dnf install -- "$1"'
-                break
-            case "flatpak":
-                script = 'flatpak install -y "$1"'
-                break
-            case "aur-missing":
-                Quickshell.execDetached(["/usr/bin/notify-send",
-                    Translation.tr("Software"),
-                    Translation.tr("This package requires an AUR helper (yay or paru)"),
-                    "-a", "iNiR"])
-                return false
-            default:
-                return false
+        if (target.pm === "aur-missing") {
+            Quickshell.execDetached(["notify-send", Translation.tr("Software"),
+                Translation.tr("This package requires an AUR helper (yay or paru)"), "-a", "iNiR"])
+            return false
         }
-
-        root._runTerminalScript(script, [target.pkg])
+        root._runTerminalAction("install", target.pm, target.pkg)
 
         // Schedule a re-check after user likely finishes
         _refreshTimer.restart()
@@ -301,46 +249,14 @@ Singleton {
         const targets = app.targets ?? {}
         const pm = root._detectedPm
 
-        let script = ""
-        let pkg = ""
-        switch (pm) {
-            case "pacman":
-                pkg = targets.pacman ?? targets.aur ?? ""
-                if (pkg.length === 0) return false
-                script = 'sudo pacman -Rns -- "$1"'
-                break
-            case "xbps":
-                pkg = targets.xbps ?? ""
-                if (pkg.length > 0) {
-                    script = 'sudo xbps-remove -R -- "$1"'
-                } else if (root._flatpakAvailable && targets.flatpak) {
-                    pkg = targets.flatpak
-                    script = 'flatpak uninstall -y "$1"'
-                } else {
-                    return false
-                }
-                break
-            case "apt":
-                pkg = targets.apt ?? ""
-                if (pkg.length === 0) return false
-                script = 'sudo apt remove -- "$1"'
-                break
-            case "dnf":
-                pkg = targets.dnf ?? ""
-                if (pkg.length === 0) return false
-                script = 'sudo dnf remove -- "$1"'
-                break
-            default:
-                // Try flatpak remove
-                if (root._flatpakAvailable && targets.flatpak) {
-                    pkg = targets.flatpak
-                    script = 'flatpak uninstall -y "$1"'
-                } else {
-                    return false
-                }
+        let manager = pm
+        let pkg = pm === "pacman" ? (targets.pacman ?? targets.aur ?? "") : (targets[pm] ?? "")
+        if (pkg.length === 0 && root._flatpakAvailable && targets.flatpak) {
+            manager = "flatpak"
+            pkg = targets.flatpak
         }
-
-        root._runTerminalScript(script, [pkg])
+        if (pkg.length === 0) return false
+        root._runTerminalAction("remove", manager, pkg)
         _refreshTimer.restart()
         return true
     }
@@ -392,24 +308,29 @@ Singleton {
 
     // ─── IPC ───────────────────────────────────────────────────────
 
+    /// App catalog service. Browse, search, and install curated applications.
     IpcHandler {
         target: "appCatalog"
 
+        /// Refresh the installed-state cache
         function refresh(): string {
             root.refresh()
             return "refreshing installed status"
         }
 
+        /// Filter catalog entries by query
         function search(query: string): string {
             root.searchQuery = query
             return "filter set to: " + query
         }
 
+        /// Install app by catalog ID
         function install(id: string): string {
             const ok = root.installApp(id)
             return ok ? "installing " + id : "failed to install " + id
         }
 
+        /// List catalog apps with install status and descriptions
         function list(): string {
             return root.catalog.map(a => {
                 const installed = root.isInstalled(a.id) ? " [installed]" : ""

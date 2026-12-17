@@ -7,15 +7,15 @@ import qs.services
 
 /**
  * Config-backed event-sound row: the collapsed row names the sound in use
- * and previews it; it expands into the current theme's sound list with
- * per-row preview, plus a custom file path field. No dropdowns.
+ * and previews it; it expands into the event's sound in every pack, each
+ * with its own preview, plus a custom file path field. No dropdowns.
  *
  * Shared by both families (registered in this folder's qmldir), styled
  * with Appearance tokens on purpose. Usage:
  *
  *   SoundPicker {
  *       label: Translation.tr("Notification")
- *       eventId: "notification"   // key in Audio.soundEvents / sounds.events
+ *       eventId: "notification"   // a pack file's name and its key in sounds.events
  *   }
  */
 ColumnLayout {
@@ -26,14 +26,14 @@ ColumnLayout {
     property bool expanded: false
 
     readonly property string currentValue: Config.options?.sounds?.events?.[root.eventId] ?? ""
-    readonly property string themeDefault: Audio.soundEvents[root.eventId] ?? ""
     readonly property bool isFile: currentValue.startsWith("/") || currentValue.startsWith("file://")
+    readonly property string defaultLabel: Audio.packInUseLabel
     readonly property string displayValue: currentValue === ""
-        ? Translation.tr("Theme default (%1)").arg(themeDefault)
-        : (isFile ? currentValue.split("/").pop() : currentValue)
+        ? root.defaultLabel
+        : (isFile ? currentValue.split("/").pop() : Audio.packLabel(currentValue))
 
     function setValue(value) {
-        Config.setNestedValue("sounds.events." + root.eventId, value)
+        Audio.chooseEventPack(root.eventId, value)
     }
 
     spacing: 4
@@ -95,7 +95,7 @@ ColumnLayout {
                 HoverHandler { id: previewHover }
                 TapHandler {
                     id: previewTap
-                    onTapped: Audio.playEvent(root.eventId)
+                    onTapped: Audio.previewEvent(root.eventId, "")
                 }
             }
 
@@ -113,10 +113,12 @@ ColumnLayout {
         }
     }
 
-    // Expanded: theme sound list with per-row preview
+    // Expanded: the event in every other pack, each with its preview
     Loader {
         Layout.fillWidth: true
         Layout.preferredHeight: root.expanded ? 280 : 0
+        // a closed row takes no layout spacing for its hidden parts
+        visible: root.expanded
         active: root.expanded
         asynchronous: false
 
@@ -129,7 +131,7 @@ ColumnLayout {
                 anchors.fill: parent
                 anchors.margins: 8
                 clip: true
-                model: [""].concat(Audio.themeSounds)
+                model: [""].concat(Audio.packs)
 
                 delegate: Rectangle {
                     id: row
@@ -151,9 +153,7 @@ ColumnLayout {
 
                         StyledText {
                             Layout.fillWidth: true
-                            text: row.modelData === ""
-                                ? Translation.tr("Theme default (%1)").arg(root.themeDefault)
-                                : row.modelData
+                            text: row.modelData === "" ? root.defaultLabel : Audio.packLabel(row.modelData)
                             font.pixelSize: Appearance.font.pixelSize.small
                             color: row.isSelected ? Appearance.colors.colOnPrimaryContainer
                                  : Appearance.colors.colOnLayer2
@@ -174,8 +174,7 @@ ColumnLayout {
                             HoverHandler { id: rowPlayHover }
                             TapHandler {
                                 id: rowPlayTap
-                                onTapped: Audio.playSystemSound(
-                                    row.modelData === "" ? root.themeDefault : row.modelData)
+                                onTapped: Audio.previewEvent(root.eventId, row.modelData || Audio.soundPack)
                             }
                         }
                     }
@@ -196,6 +195,7 @@ ColumnLayout {
     Loader {
         Layout.fillWidth: true
         Layout.preferredHeight: root.expanded ? 44 : 0
+        visible: root.expanded
         active: root.expanded
         asynchronous: false
 
@@ -215,6 +215,7 @@ ColumnLayout {
                     color: Appearance.colors.colOnLayer2
                 }
                 TextInput {
+                    cursorDelegate: TextCursor {}
                     id: customPathInput
                     Layout.fillWidth: true
                     text: root.isFile ? root.currentValue : ""

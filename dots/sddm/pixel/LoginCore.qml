@@ -1,11 +1,11 @@
 // What every iRiS login style shares: theme.conf, SDDM's accounts and sessions, signing in and its outcome.
-// A style owns the pixels; this owns the state. SDDM's Qt only: no Quickshell, no IrisStyle; sync-pixel-sddm.py
+// A style owns the pixels; this owns the state. SDDM's Qt only: no Quickshell, no IrisStyle; inir-accel sddm-sync
 // writes the values those would give.
 import QtQuick 2.15
-import SddmComponents 2.0
 
 QtObject {
     id: core
+    property var design: ({})
 
     // ── theme.conf ──
     function cfg(key, fallback) {
@@ -20,11 +20,11 @@ QtObject {
         return String(core.cfg(key, fallback ? "true" : "false")).toLowerCase() === "true"
     }
 
-    readonly property color accent: core.cfg("irisAccent", "#a8c7fa")
+    readonly property color accent: design.accent || core.cfg("irisAccent", "#a8c7fa")
     // Thin strokes (a caret, a rule, a ring) need chroma to read as colour; the palette's accent is a pastel.
     readonly property color accentInk: Qt.hsla(core.accent.hslHue, Math.min(1, core.accent.hslSaturation * 1.1 + 0.1),
         Math.min(core.accent.hslLightness, 0.7), 1)
-    readonly property color onAccent: core.accent.hslLightness > 0.6 ? "#101012" : "#ffffff"
+    readonly property color inkOnAccent: core.accent.hslLightness > 0.6 ? "#101012" : "#ffffff"
     readonly property color highlight: core.cfg("irisHighlight", "#ff9f0a")
     readonly property color danger: core.cfg("irisDanger", "#ff6961")
     readonly property color surface: core.cfg("irisSurface", "#0b0b0c")
@@ -35,21 +35,24 @@ QtObject {
         : core.cfg("irisPicture", config.background || "")
     // A light picture gets an even veil so white type keeps its contrast (the sync measures it).
     readonly property real lift: Math.max(0, Math.min(0.5, core.num("irisLift", 0)))
-    readonly property bool showAvatar: core.flag("irisAvatar", true)
-    readonly property bool showName: core.flag("irisName", true)
+    readonly property bool showAvatar: design.avatar === undefined ? core.flag("irisAvatar", true) : !!design.avatar
+    readonly property bool showName: manyUsers || (design.name === undefined ? core.flag("irisName", true) : !!design.name)
     readonly property bool showHint: core.flag("irisHint", true)
 
     // ── Time ──
     property date now: new Date()
     readonly property string wantedClock: String(core.cfg("irisClockFormat", "auto"))
-    readonly property bool twelve: core.wantedClock === "12h"
+    readonly property bool twelve: design.twelve !== undefined ? !!design.twelve : core.wantedClock === "12h"
         || (core.wantedClock === "auto" && /a/i.test(Qt.locale().timeFormat(Locale.ShortFormat)))
-    readonly property string hours: Qt.formatDateTime(core.now, core.twelve ? "h" : "HH")
-    readonly property string minutes: Qt.formatDateTime(core.now, "mm")
+    // Qt's "h" counts to 23 unless the same format holds AP: the 12-hour figure is worked out here.
+    readonly property string hours: core.twelve ? String((core.now.getHours() + 11) % 12 + 1) : Qt.formatDateTime(core.now, "HH")
+    readonly property string minutes: Qt.formatDateTime(core.now, design.seconds ? "mm:ss" : "mm")
     readonly property string meridiem: core.twelve ? Qt.formatDateTime(core.now, "AP") : ""
     function sentence(s) { return s.length > 0 ? s.charAt(0).toUpperCase() + s.slice(1) : s }
     readonly property string date: {
-        const style = String(core.cfg("irisDateFormat", "long"))
+        if (design.date === 0) return ""
+        if (design.date === 2) return core.sentence(Qt.locale().toString(core.now,"ddd d MMM"))
+        const style = design.date === 1 ? "long" : String(core.cfg("irisDateFormat", "long"))
         if (style === "weekday") return core.sentence(Qt.locale().toString(core.now, "dddd"))
         if (style === "short") return core.sentence(Qt.locale().toString(core.now, "ddd d MMM"))
         if (style === "numeric") return Qt.locale().toString(core.now, Locale.ShortFormat)
@@ -57,9 +60,9 @@ QtObject {
     }
     readonly property string weekday: core.sentence(Qt.locale().toString(core.now, "dddd"))
     readonly property string dayMonth: Qt.locale().toString(core.now, "d MMMM")
-    // Ticks on the minute, not every second: nothing on this screen shows seconds.
+    // Align to the next minute unless seconds are visible.
     property Timer ticker: Timer {
-        interval: Math.max(1000, (60 - core.now.getSeconds()) * 1000)
+        interval: core.design.seconds ? 1000 : Math.max(1000, (60 - core.now.getSeconds()) * 1000)
         running: true; repeat: true
         onTriggered: core.now = new Date()
     }
@@ -96,7 +99,7 @@ QtObject {
     function nextLayout() { keyboard.currentLayout = (keyboard.currentLayout + 1) % keyboard.layouts.length }
 
     // ── Signing in ──
-    property TextConstants text: TextConstants {}
+    readonly property var text: greeterStrings
     property Item field: null
     property bool signingIn: false
     property bool failed: false
@@ -109,6 +112,7 @@ QtObject {
         if (core.signingIn || !core.field) return
         core.signingIn = true
         core.failed = false
+        core.notice = ""
         sddm.login(core.userLogin, core.field.text, core.sessionIndex)
     }
     function typed() {
@@ -118,6 +122,7 @@ QtObject {
         target: sddm
         function onLoginSucceeded() { core.signingIn = true; core.succeeded = true; core.granted() }
         function onLoginFailed() {
+            core.notice = ""
             core.signingIn = false
             core.failed = true
             if (core.field) { core.field.text = ""; core.field.forceActiveFocus() }
@@ -125,26 +130,27 @@ QtObject {
         }
         function onInformationMessage(message) { core.notice = String(message || "") }
     }
-    readonly property string hint: core.signingIn ? ""
-        : core.notice.length > 0 ? core.notice
+    // A notice shows while signing in too: pam_fprintd asks for the finger mid-attempt, before any yes or no.
+    readonly property string hint: core.notice.length > 0 ? core.notice
+        : core.signingIn ? ""
         : core.failed ? core.text.loginFailed
         : keyboard.capsLock ? core.text.capslockWarning : ""
     readonly property bool hintIsWarning: !core.signingIn && (core.failed || core.notice.length > 0)
 
     // ── Fonts: one static file per weight (a variable font ignores font.weight); the installer copies them ──
-    property FontLoader symbols: FontLoader { source: "fonts/MaterialSymbolsRounded.ttf" }
-    readonly property string symbolFont: core.symbols.status === FontLoader.Ready ? core.symbols.name : ""
+    property FontLoader symbols: FontLoader { source: config.rehearsal === true ? "" : "fonts/MaterialSymbolsRounded.ttf" }
+    readonly property string symbolFont: config.rehearsal === true ? config.symbolFont : core.symbols.status === FontLoader.Ready ? core.symbols.name : ""
     property list<QtObject> faces: [
-        FontLoader { source: "fonts/Rubik-Light.ttf" },
-        FontLoader { source: "fonts/Rubik-Regular.ttf" },
-        FontLoader { source: "fonts/Rubik-Medium.ttf" },
-        FontLoader { source: "fonts/Rubik-SemiBold.ttf" },
-        FontLoader { source: "fonts/Rubik-Bold.ttf" },
-        FontLoader { source: "fonts/Rubik-ExtraBold.ttf" },
-        FontLoader { source: "fonts/Rubik-Black.ttf" },
-        FontLoader { source: "fonts/Inter-Regular.ttf" },
-        FontLoader { source: "fonts/Inter-Medium.ttf" },
-        FontLoader { source: "fonts/Inter-SemiBold.ttf" },
-        FontLoader { source: "fonts/Inter-Bold.ttf" }
+        FontLoader { source: config.rehearsal === true ? "" : "fonts/Rubik-Light.ttf" },
+        FontLoader { source: config.rehearsal === true ? "" : "fonts/Rubik-Regular.ttf" },
+        FontLoader { source: config.rehearsal === true ? "" : "fonts/Rubik-Medium.ttf" },
+        FontLoader { source: config.rehearsal === true ? "" : "fonts/Rubik-SemiBold.ttf" },
+        FontLoader { source: config.rehearsal === true ? "" : "fonts/Rubik-Bold.ttf" },
+        FontLoader { source: config.rehearsal === true ? "" : "fonts/Rubik-ExtraBold.ttf" },
+        FontLoader { source: config.rehearsal === true ? "" : "fonts/Rubik-Black.ttf" },
+        FontLoader { source: config.rehearsal === true ? "" : "fonts/Inter-Regular.ttf" },
+        FontLoader { source: config.rehearsal === true ? "" : "fonts/Inter-Medium.ttf" },
+        FontLoader { source: config.rehearsal === true ? "" : "fonts/Inter-SemiBold.ttf" },
+        FontLoader { source: config.rehearsal === true ? "" : "fonts/Inter-Bold.ttf" }
     ]
 }

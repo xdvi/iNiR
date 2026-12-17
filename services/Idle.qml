@@ -4,6 +4,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import qs
 import qs.modules.common
 import qs.modules.common.functions
 import qs.services
@@ -29,8 +30,19 @@ Singleton {
     readonly property int suspendTimeout: batteryProfileActive
         ? (Config.options?.idle?.onBattery?.suspendTimeout ?? 600)
         : (Config.options?.idle?.suspendTimeout ?? 0)
-    readonly property string launcherPath: Quickshell.shellPath("scripts/inir")
+    // The rest screen is the same on battery: it costs nothing the screen-off timeout would save.
+    readonly property int restTimeout: Config.options?.idle?.restTimeout ?? 120
+    readonly property string launcherPath: Directories.inir
+    readonly property string jayIdleTarget: Config.ready && Persistent.ready && CompositorService.isJay
+        ? IdlePolicy.jayInterval(root.inhibit, root.screenOffTimeout) : ""
+    property string _jayIdleSent: ""
+    property int _jayIdleRetries: 0
+    onJayIdleTargetChanged: {
+        root._jayIdleRetries = 0
+        jayIdleSync.restart()
+    }
 
+    onRestTimeoutChanged: _restartSwayidle()
     onScreenOffTimeoutChanged: _restartSwayidle()
     onLockTimeoutChanged: _restartSwayidle()
     onSuspendTimeoutChanged: _restartSwayidle()
@@ -49,7 +61,52 @@ Singleton {
     }
 
     function notifyResumed(): void {
+        if (root.jayIdleTarget.length > 0) {
+            root._jayIdleRetries = 0
+            jayIdleSync.restart()
+        }
         root.resumed()
+    }
+
+    function _syncJayIdle(): void {
+        if (!root.jayIdleTarget || jayIdleProcess.running) return
+        root._jayIdleSent = root.jayIdleTarget
+        jayIdleProcess.command = ["jay", "idle", "set", root._jayIdleSent]
+        jayIdleProcess.running = true
+    }
+
+    Process {
+        id: jayIdleProcess
+        stderr: StdioCollector { id: jayIdleError }
+        onExited: code => {
+            if (!root.jayIdleTarget) return
+            if (root._jayIdleSent !== root.jayIdleTarget) {
+                root._jayIdleRetries = 0
+                jayIdleSync.restart()
+            } else if (code !== 0) {
+                console.warn("[Idle] Jay idle policy failed: " + jayIdleError.text.trim())
+                if (++root._jayIdleRetries < 3) jayIdleSync.restart()
+            }
+        }
+    }
+    Timer {
+        id: jayIdleSync
+        interval: 200
+        onTriggered: root._syncJayIdle()
+    }
+
+    // The rest screen never shows over the lock or the session screen; whatever shows it, any input sends it away.
+    function showRest(): void {
+        if (GlobalStates.screenLocked || GlobalStates.sessionOpen)
+            return
+        // An open panel that holds the keyboard keeps it (Niri gives it to the oldest exclusive surface), and a key
+        // would then go to the panel under the rest screen instead of sending the rest screen away. So panels close.
+        DevNavigation.closeAll()
+        GlobalStates.restOpen = true
+    }
+
+    function hideRest(): void {
+        GlobalStates.restOpen = false
     }
 
     function _restartSwayidle() {
@@ -65,8 +122,13 @@ Singleton {
     function _startSwayidle() {
         if (inhibit) return
 
-        const cmd = ["/usr/bin/swayidle", "-w"]
+        const cmd = ["swayidle", "-w"]
         const lockBeforeSleep = Config.options?.idle?.lockBeforeSleep !== false
+
+        if (restTimeout > 0) {
+            const inir = StringUtils.shellSingleQuoteEscape(root.launcherPath);
+            cmd.push("timeout", restTimeout.toString(), `'${inir}' rest show`, "resume", `'${inir}' rest hide`)
+        }
 
         if (screenOffTimeout > 0 && CompositorService.isNiri) {
             const inir = StringUtils.shellSingleQuoteEscape(root.launcherPath);
@@ -89,7 +151,7 @@ Singleton {
         }
 
         if (suspendTimeout > 0) {
-            cmd.push("timeout", suspendTimeout.toString(), `/bin/sh -c '${StringUtils.shellSingleQuoteEscape(Session.powerActionScript)}' sh suspend`)
+            cmd.push("timeout", suspendTimeout.toString(), `'${StringUtils.shellSingleQuoteEscape(Directories.inir)}' __power suspend`)
         }
 
         if (lockBeforeSleep) {
@@ -124,6 +186,30 @@ Singleton {
     }
 
     Connections {
+        target: GlobalStates
+        function onScreenLockedChanged() {
+            if (GlobalStates.screenLocked) root.hideRest()
+        }
+        function onSessionOpenChanged() {
+            if (GlobalStates.sessionOpen) root.hideRest()
+        }
+    }
+
+    /// The rest screen: the active family's calm clock over every screen, sent away by a key, a click or a moved pointer.
+    /// `idle.restTimeout` shows it after that many idle seconds (0 = never); it never shows over the lock.
+    IpcHandler {
+        target: "rest"
+        /// Show the rest screen
+        function show(): void { root.showRest() }
+        /// Send the rest screen away
+        function hide(): void { root.hideRest() }
+        /// Show or hide the rest screen
+        function toggle(): void { if (GlobalStates.restOpen) root.hideRest(); else root.showRest() }
+        /// "shown" or "hidden"
+        function status(): string { return GlobalStates.restOpen ? "shown" : "hidden" }
+    }
+
+    Connections {
         target: Persistent
         function onReadyChanged() {
             if (Persistent.ready && Persistent.states?.idle?.inhibit)
@@ -136,6 +222,7 @@ Singleton {
             root.inhibit = true
         else if (Config.ready)
             root._restartSwayidle()
+        if (root.jayIdleTarget) jayIdleSync.restart()
     }
 
     Component.onDestruction: _stopSwayidle()

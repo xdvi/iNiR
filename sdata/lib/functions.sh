@@ -3,9 +3,10 @@
 
 # shellcheck shell=bash
 
-if [[ -n "${REPO_ROOT:-}" && -f "${REPO_ROOT}/scripts/lib/niri-session-env.sh" ]]; then
-  source "${REPO_ROOT}/scripts/lib/niri-session-env.sh"
+if [[ -f "${BASH_SOURCE[0]%/*}/cli-binary.sh" ]]; then
+  source "${BASH_SOURCE[0]%/*}/cli-binary.sh"
 fi
+
 
 function try { "$@" || sleep 0; }
 
@@ -97,282 +98,347 @@ function showfun(){
   fi
 }
 
-function pause(){
-  if [ ! "$ask" == "false" ];then
-    printf "${STY_FAINT}${STY_SLANT}"
-    local p; read -p "(Ctrl-C to abort, Enter to proceed)" p
-    printf "${STY_RST}"
-  fi
-}
-
 function prevent_sudo_or_root(){
   case $(whoami) in
     root) echo -e "${STY_RED}[$0]: Do NOT run as root. Aborting...${STY_RST}";exit 1;;
   esac
 }
 
-function command_exists() {
-  command -v "$1" >/dev/null 2>&1
+# The inir binary's install wizard runs setup quietly and follows it through the
+# descriptor in INIR_EVENTS_FD: one "kind<TAB>text" line per thing worth showing.
+function inir_event() {
+  [[ -n "${INIR_EVENTS_FD:-}" ]] || return 0
+  local text="${2//$'\n'/ }"
+  printf '%s\t%s\n' "$1" "${text//$'\t'/ }" >&"${INIR_EVENTS_FD}" 2>/dev/null || true
 }
 
 function log_info() {
+  inir_event info "$1"
   if ! ${quiet:-false}; then
     echo -e "  ${STY_BLUE}→${STY_RST} $1"
   fi
 }
 
 function log_success() {
+  inir_event ok "$1"
   if ! ${quiet:-false}; then
     echo -e "  ${STY_GREEN}✓${STY_RST} $1"
   fi
 }
 
 function log_warning() {
+  inir_event warn "$1"
   echo -e "  ${STY_YELLOW}⚠${STY_RST} $1"
 }
 
 function log_error() {
+  inir_event error "$1"
   echo -e "  ${STY_RED}✗${STY_RST} $1" >&2
 }
 
-function log_header() {
-  if ! ${quiet:-false}; then
-    echo -e "\n  ${STY_PURPLE}${STY_BOLD}$1${STY_RST}"
-  fi
+# A file Home Manager (or any Nix tool) manages is a link into the read-only store: setup leaves it to its owner
+nix_managed() { [[ -L "$1" && "$(readlink -f "$1")" == /nix/store/* ]]; }
+
+# xdg_data_path SUBPATH: the first data dir holding it (XDG_DATA_HOME, then XDG_DATA_DIRS: the Nix profiles there,
+# /usr/share everywhere); fails when none does
+xdg_data_path() {
+  local dir IFS=:
+  for dir in "${XDG_DATA_HOME:-$HOME/.local/share}" ${XDG_DATA_DIRS:-/usr/local/share:/usr/share} /usr/share; do
+    [[ -n "$dir" && -e "$dir/$1" ]] && { printf '%s/%s\n' "$dir" "$1"; return 0; }
+  done
+  return 1
 }
 
-# File operations for 3.files.sh
-cp_file(){
-  # $1 = source, $2 = target
-  local src="$1"
-  local dst="$2"
+# qt_plugin_on_path PLUGIN: a Qt plugin where Nix's Qt finds it: QT_PLUGIN_PATH, then each Nix profile (Home Manager
+# sets no QT_PLUGIN_PATH; nixpkgs' Qt looks beside the profiles on PATH). Distros answer by package.
+qt_plugin_on_path() {
+  local dir IFS=:
+  for dir in ${QT_PLUGIN_PATH:-} "$HOME/.nix-profile/lib/qt-6/plugins" "$HOME/.local/state/nix/profile/lib/qt-6/plugins" \
+      "/etc/profiles/per-user/${USER:-}/lib/qt-6/plugins" /run/current-system/sw/lib/qt-6/plugins \
+      /nix/var/nix/profiles/default/lib/qt-6/plugins; do
+    [[ -n "$dir" && -e "$dir/$1" ]] && return 0
+  done
+  return 1
+}
 
-  x mkdir -p "$(dirname "$dst")"
+# kde_platform_theme_present: KDE's Qt platform theme (plasma-integration) is installed
+kde_platform_theme_present() {
+  xbps-query -p pkgver plasma-integration >/dev/null 2>&1 \
+    || pacman -Q plasma-integration >/dev/null 2>&1 \
+    || dpkg -l plasma-integration 2>/dev/null | grep -q '^ii' \
+    || rpm -q plasma-integration >/dev/null 2>&1 \
+    || [[ -f /usr/lib/qt6/plugins/platformthemes/KDEPlasmaPlatformTheme6.so ]] \
+    || qt_plugin_on_path platformthemes/KDEPlasmaPlatformTheme6.so
+}
 
-  # Avoid failing when source and destination are the same file
-  # (e.g. when ~/.config/quickshell/inir points into the repo).
-  if [[ -e "$dst" ]]; then
-    local src_real dst_real
-    src_real="$(realpath -se "$src" 2>/dev/null || echo "$src")"
-    dst_real="$(realpath -se "$dst" 2>/dev/null || echo "$dst")"
+# repair_qt_platform_theme: a Niri config setup left on the qt6ct fallback (no plasma-integration then) takes KDE's
+# theme once it is there, as a fresh install would; never the other way. Sets INIR_QT_THEME_REPAIRED.
+repair_qt_platform_theme() {
+  local niri="${XDG_CONFIG_HOME:-$HOME/.config}/niri" f
+  INIR_QT_THEME_REPAIRED=0
+  for f in "$niri/config.d/40-environment.kdl" "$niri/config.kdl"; do
+    [[ -f "$f" ]] && ! nix_managed "$f" && grep -q 'QT_QPA_PLATFORMTHEME "qt6ct"' "$f" || continue
+    kde_platform_theme_present || return 0
+    sed -i 's/QT_QPA_PLATFORMTHEME "qt6ct"/QT_QPA_PLATFORMTHEME "kde"/' "$f" || return 1
+    INIR_QT_THEME_REPAIRED=1
+  done
+}
 
-    if [[ "$src_real" == "$dst_real" ]]; then
-      echo -e "${STY_BLUE}[$0]: cp_file: '$src' and '$dst' are the same file, skipping copy.${STY_RST}"
-    else
-      x cp -f "$src" "$dst"
-    fi
-  else
-    x cp -f "$src" "$dst"
+# awk_in_place FILE AWK_ARGS...: FILE takes awk's output when awk exits 0, written through a link with its mode kept;
+# rc 1 when awk declined, 2 when the write failed
+awk_in_place() {
+  local file="$1" tmp rc=0
+  shift
+  tmp="$(mktemp "${TMPDIR:-/tmp}/inir-awk.XXXXXX")" || return 2
+  if awk "$@" "$file" > "$tmp"; then cat "$tmp" > "$file" || rc=2; else rc=1; fi
+  rm -f "$tmp"
+  return "$rc"
+}
+
+# repair_java_awt_environment: the Niri and Umbriel environment setup wrote gets _JAVA_AWT_WM_NONREPARENTING, as a
+# fresh install has it (Java AWT apps on xwayland-satellite draw blank windows without it): first in the block, so no
+# brace or table end has to be found. Never twice, never where the person's config names it already. Sets
+# INIR_JAVA_ENV_REPAIRED.
+repair_java_awt_environment() {
+  local cfg="${XDG_CONFIG_HOME:-$HOME/.config}" name=_JAVA_AWT_WM_NONREPARENTING f rc
+  local why="Java (AWT/Swing) apps on xwayland-satellite draw blank windows without it."
+  INIR_JAVA_ENV_REPAIRED=0
+
+  # Niri: the file the launcher reads the environment from (_niri_app_environment_file, scripts/inir)
+  f="$cfg/niri/config.d/40-environment.kdl"
+  if [[ ! -f "$f" ]] || { [[ -f "$cfg/niri/config.kdl" ]] \
+      && ! grep -Eq '^[[:space:]]*include[[:space:]]+"config\.d/40-environment\.kdl"[[:space:]]*(//.*)?$' "$cfg/niri/config.kdl"; }; then
+    f="$cfg/niri/config.kdl"
+  fi
+  if [[ -f "$f" ]] && ! nix_managed "$f" && ! grep -qs "$name" "$cfg/niri/config.kdl" "$cfg/niri"/config.d/*.kdl; then
+    rc=0
+    awk_in_place "$f" -v c="    // $why" -v v="    $name \"1\"" '
+      { print }
+      !done && /^[[:space:]]*environment[[:space:]]*[{][[:space:]]*(\/\/.*)?$/ { print c; print v; print ""; done = 1 }
+      END { exit !done }' || rc=$?
+    [[ "$rc" -eq 2 ]] && return 1
+    [[ "$rc" -eq 0 ]] && INIR_JAVA_ENV_REPAIRED=$((INIR_JAVA_ENV_REPAIRED + 1))
   fi
 
-  x mkdir -p "$(dirname "${INSTALLED_LISTFILE}")"
-  realpath -se "$dst" >> "${INSTALLED_LISTFILE}"
+  # Umbriel: its 40-environment.toml, under the [environment] header
+  f="$cfg/umbriel/config.d/40-environment.toml"
+  if [[ -f "$f" ]] && ! nix_managed "$f" && ! grep -qs "$name" "$cfg/umbriel/config.toml" "$cfg/umbriel"/config.d/*.toml; then
+    rc=0
+    awk_in_place "$f" -v c="# $why" -v v="$name = \"1\"" '
+      { print }
+      !done && /^[[:space:]]*\[[[:space:]]*environment[[:space:]]*\][[:space:]]*(#.*)?$/ { print c; print v; done = 1 }
+      END { exit !done }' || rc=$?
+    [[ "$rc" -eq 2 ]] && return 1
+    [[ "$rc" -eq 0 ]] && INIR_JAVA_ENV_REPAIRED=$((INIR_JAVA_ENV_REPAIRED + 1))
+  fi
+  return 0
 }
 
 # Generate rsync exclusions from the same policy used by package delivery and manifests.
 # Resolve relative paths against the source checkout, not the copied directory's basename.
-INIR_PAYLOAD_TOOL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-payload.py"
-_runtime_rsync() {
-  local source_path payload_root relative filters
-  source_path="$(realpath -e -- "$1")" || return
-  payload_root="$(cd "$(dirname "$INIR_PAYLOAD_TOOL")/../.." && pwd)" || return
-  relative="${source_path#"$payload_root"/}"
-  [[ "$relative" != "$source_path" ]] || { echo "Install source is outside repository" >&2; return 1; }
-  filters="$(python3 "$INIR_PAYLOAD_TOOL" filters --root "$payload_root" --subdir "$relative")" || return
-  local -a exclusions
-  mapfile -t exclusions <<< "$filters"
-  local target="$2"
-  shift 2
-  rsync -a "${exclusions[@]}" "$@" "$source_path/" "$target/"
+source "$(dirname "${BASH_SOURCE[0]}")/runtime-payload.sh"
+# Keep user templates during upgrades. GTK CSS has a separate writer; remove
+# only its output entries, not unrelated custom templates or metadata.
+install_theming_templates() {
+  nix_managed "$2" && return 0
+  inir_native_cli setup-assets templates "$INIR_PAYLOAD_ROOT" "$1" "$2" "$INSTALLED_LISTFILE"
 }
 
-rsync_dir() (
-  set -o pipefail
-  x mkdir -p "$2"
-  local dest
-  dest="$(realpath -se -- "$2")" || return
-  x mkdir -p "$(dirname "${INSTALLED_LISTFILE}")"
-  _runtime_rsync "$1" "$2" --out-format='%i %n' | awk -v d="$dest" '$1 ~ /^>/{ sub(/^[^ ]+ /,""); printf d "/" $0 "\n" }' >> "${INSTALLED_LISTFILE}"
-)
+inir_rc_block() {
+  inir_native_cli integration rc-block "$@"
+}
 
-rsync_dir__sync() (
-  set -o pipefail
-  x mkdir -p "$2"
-  local dest
-  dest="$(realpath -se -- "$2")" || return
-  x mkdir -p "$(dirname "${INSTALLED_LISTFILE}")"
-  _runtime_rsync "$1" "$2" --delete --out-format='%i %n' | awk -v d="$dest" '$1 ~ /^>/{ sub(/^[^ ]+ /,""); printf d "/" $0 "\n" }' >> "${INSTALLED_LISTFILE}"
-)
-
-function install_file(){
-  local s="$1"
-  local t="$2"
-  if [ -f "$t" ] && ! ${quiet:-false}; then
-    echo -e "${STY_YELLOW}[$0]: \"$t\" will be overwritten.${STY_RST}"
+# v2 ran its helpers in a Python venv; inir-accel runs them now. It goes once the installed shell never reads it
+# (a rollback to v2 still does): an update calls this before touching anything and once the new shell loaded. The
+# fish file and the rc lines only ever carried its path.
+retire_python_venv() {
+  local runtime="${II_TARGET:-${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/inir}"
+  local fish="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/inir-env.fish" rc
+  [[ -e "$runtime/sdata/uv/requirements.txt" ]] && return 0
+  rm -rf -- "${XDG_STATE_HOME:-$HOME/.local/state}/quickshell/.venv"
+  if [[ -f "$fish" ]] && ! grep -qv -e '^#' -e '^$' -e '^set -gx INIR_VENV ' -e '^set -gx ILLOGICAL_IMPULSE_VIRTUAL_ENV ' "$fish"; then
+    rm -f -- "$fish"
   fi
-  v cp_file "$s" "$t"
-}
-
-function install_file__auto_backup(){
-  local s="$1"
-  local t="$2"
-  if [ -f "$t" ];then
-    if ! ${quiet:-false}; then
-      echo -e "${STY_YELLOW}[$0]: \"$t\" exists.${STY_RST}"
-    fi
-    if ${INSTALL_FIRSTRUN};then
-      if ! ${quiet:-false}; then
-        echo -e "${STY_BLUE}[$0]: First run - backing up.${STY_RST}"
-      fi
-      v mv "$t" "$t.old"
-      v cp_file "$s" "$t"
-    else
-      if ! ${quiet:-false}; then
-        echo -e "${STY_BLUE}[$0]: Not first run - preserving existing file${STY_RST}"
-      fi
-    fi
-  else
-    if ! ${quiet:-false}; then
-      echo -e "${STY_GREEN}[$0]: \"$t\" does not exist.${STY_RST}"
-    fi
-    v cp_file "$s" "$t"
-  fi
-}
-
-function install_dir(){
-  local s="$1"
-  local t="$2"
-  if [ -d "$t" ] && ! ${quiet:-false}; then
-    echo -e "${STY_YELLOW}[$0]: \"$t\" will be merged.${STY_RST}"
-  fi
-  rsync_dir "$s" "$t"
-}
-
-function install_dir__sync(){
-  local s="$1"
-  local t="$2"
-  if [ -d "$t" ] && ! ${quiet:-false}; then
-    echo -e "${STY_YELLOW}[$0]: \"$t\" will be synced (--delete).${STY_RST}"
-  fi
-  rsync_dir__sync "$s" "$t"
-}
-
-function install_dir__skip_existed(){
-  local s="$1"
-  local t="$2"
-  if [ -d "$t" ];then
-    if ! ${quiet:-false}; then
-      echo -e "${STY_BLUE}[$0]: \"$t\" exists, skipping.${STY_RST}"
-    fi
-  else
-    if ! ${quiet:-false}; then
-      echo -e "${STY_YELLOW}[$0]: \"$t\" does not exist.${STY_RST}"
-    fi
-    v rsync_dir "$s" "$t"
-  fi
-}
-
-function ensure_launcher_path_in_shells(){
-  local launcher_dir="$1"
-  [[ -n "$launcher_dir" ]] || return 0
-
-  local marker="# iNiR launcher PATH"
-  local end_marker="# end iNiR launcher PATH"
-  local sh_block="
-${marker}
-case \":\$PATH:\" in
-  *:\"${launcher_dir}\":*) ;;
-  *) export PATH=\"${launcher_dir}:\$PATH\" ;;
-esac
-${end_marker}
-"
-  local shell_file=""
-
-  for shell_file in "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.bashrc" \
-                    "$HOME/.zprofile" "$HOME/.zshrc"; do
-    touch "$shell_file"
-    sed -i "/${marker}/,/${end_marker}/d" "$shell_file" 2>/dev/null || true
-    printf '%s\n' "$sh_block" >> "$shell_file"
+  for rc in bash zsh; do
+    [[ -f "$HOME/.${rc}rc" ]] && grep -q '^export INIR_VENV=' "$HOME/.${rc}rc" && grep -qxF '# iNiR environment' "$HOME/.${rc}rc" \
+      && write_inir_shell_env "$HOME/.${rc}rc" "$rc"
   done
+  return 0
+}
 
-  local fish_conf_dir="${XDG_CONFIG_HOME}/fish/conf.d"
-  mkdir -p "$fish_conf_dir"
-  cat > "${fish_conf_dir}/inir-path.fish" << EOF
-if not contains -- "${launcher_dir}" \$PATH
-    set -gx PATH "${launcher_dir}" \$PATH
-end
-EOF
-
-  if has_usable_systemd_user_manager; then
-    local manager_path
-    manager_path="$(systemctl --user show-environment 2>/dev/null \
-      | sed -n 's/^PATH=//p' | head -1)"
-    if [[ -n "$manager_path" ]]; then
-      case ":${manager_path}:" in
-        *":${launcher_dir}:"*) ;;
-        *) systemctl --user set-environment "PATH=${launcher_dir}:${manager_path}" 2>/dev/null || true ;;
-      esac
-    fi
+# Writes the iNiR environment block into a bash or zsh rc file.
+write_inir_shell_env() {
+  local rc_file="$1" shell_name="$2"
+  sed -i '/iNiR-env.sh/d' "$rc_file" 2>/dev/null || true
+  inir_rc_block set env "$rc_file" <<EOF
+# Terminal colors (Material You from the wallpaper) and the prompt only where someone types: ssh commands, scp and
+# scripts that read this file get clean output
+case \$- in *i*)
+  if [ -f ~/.local/state/quickshell/user/generated/terminal/sequences.txt ]; then
+    cat ~/.local/state/quickshell/user/generated/terminal/sequences.txt
   fi
+  # Starship prompt (fish is wired via config.fish; ${shell_name} needs its own init)
+  if command -v starship >/dev/null 2>&1; then
+    eval "\$(starship init ${shell_name})"
+  fi
+  ;;
+esac
+EOF
 }
 
 repair_legacy_niri_shell_startup() {
-  INIR_LEGACY_NIRI_STARTUP_REPAIRED=0
-  local file tmp line changed
-
-  for file in "${XDG_CONFIG_HOME}/niri/config.d/50-startup.kdl" "${XDG_CONFIG_HOME}/niri/config.kdl"; do
-    [[ -f "$file" ]] || continue
-    tmp="${file}.inir-repair.$$"
-    changed=0
-    : > "$tmp"
-    while IFS= read -r line || [[ -n "$line" ]]; do
-      if grep -Eq '^[[:space:]]*spawn-at-startup[[:space:]]+"([^"]*/)?inir"[[:space:]]+"start"([[:space:]]*//.*)?[[:space:]]*$|^[[:space:]]*spawn-at-startup[[:space:]]+"qs"[[:space:]]+"-c"[[:space:]]+"(ii|inir)"([[:space:]]*//.*)?[[:space:]]*$' <<< "$line"; then
-        changed=1
-        continue
-      fi
-      printf '%s\n' "$line" >> "$tmp"
-    done < "$file"
-    if [[ "$changed" -eq 1 ]]; then
-      mv "$tmp" "$file"
-      ((INIR_LEGACY_NIRI_STARTUP_REPAIRED++)) || true
-    else
-      rm -f "$tmp"
-    fi
-  done
+  INIR_LEGACY_NIRI_STARTUP_REPAIRED="$(inir_native_cli integration legacy-startup)"
 }
 
-sync_user_desktop_integration_from_repo() {
-  INIR_DESKTOP_INTEGRATION_CHANGED=0
+# What v2 installs still carry, set right on every update and safe to repeat: the clipboard watcher on the
+# deleted clipboard-store.py, borders that made self-drawn windows opaque, Waffle's own hide-city switch, and
+# (only on the first update off v2, while its migrations.json is still there) the clock faded at Dimming 70.
+repair_v2_leftovers() {
+  INIR_V2_LEFTOVERS_REPAIRED=0
+  local niri="${XDG_CONFIG_HOME:-$HOME/.config}/niri" conf state file rules line tmp accel dest shell
+  # `inir completions install` linked into scripts/completions, which left the base: the binary writes its own.
+  for dest in "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/inir" \
+      "${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions/_inir" \
+      "${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions/inir.fish"; do
+    [[ -L "$dest" && "$(readlink "$dest")" == */scripts/completions/inir.* ]] || continue
+    case "$dest" in
+      */bash-completion/*) shell=bash ;;
+      */_inir) shell=zsh ;;
+      *) shell=fish ;;
+    esac
+    rm -f "$dest"
+    "${INIR_CLI:-${XDG_DATA_HOME:-$HOME/.local/share}/inir/cli/inir}" completions install "$shell" >/dev/null 2>&1 || true
+    ((INIR_V2_LEFTOVERS_REPAIRED++)) || true
+  done
+  declare -F inir_config_file >/dev/null || source "${REPO_ROOT}/scripts/lib/config-path.sh"
+  conf="$(inir_config_file)"
+  state="$(inir_config_dir)/migrations.json"
 
-  local launcher_target="${XDG_BIN_HOME}/inir"
-  local icon_source="${REPO_ROOT}/assets/icons/desktop-symbolic.svg"
-  local icon_target="${XDG_DATA_HOME}/icons/hicolor/scalable/apps/inir.svg"
-  local applications_dir="${XDG_DATA_HOME}/applications"
-  local name source target tmp command
+  file="$niri/config.d/50-startup.kdl"
+  if [[ -f "$file" ]] && grep -q 'scripts/clipboard-store\.py' "$file"; then
+    sed -i 's|scripts/clipboard-store\.py|scripts/lib/accel-run clipboard-store|g' "$file" || return 1
+    ((INIR_V2_LEFTOVERS_REPAIRED++)) || true
+  fi
 
-  if [[ -f "$icon_source" ]]; then
-    mkdir -p "$(dirname "$icon_target")"
-    if [[ ! -f "$icon_target" ]] || ! cmp -s "$icon_source" "$icon_target"; then
-      cp -f "$icon_source" "$icon_target" || return 1
-      ((INIR_DESKTOP_INTEGRATION_CHANGED++)) || true
+  # Retired image watcher: keep existing owned startup files working across updates.
+  for file in "$niri/config.d/50-startup.kdl" \
+      "${XDG_CONFIG_HOME:-$HOME/.config}/umbriel/config.d/50-startup.toml" \
+      "${XDG_CONFIG_HOME:-$HOME/.config}/hypr/config.d/50-startup.lua"; do
+    if [[ -f "$file" ]] && grep -Fq '~/.config/quickshell/inir/scripts/clipboard-image-store.sh' "$file"; then
+      sed -i 's|~/.config/quickshell/inir/scripts/clipboard-image-store.sh|inir __clipboard-image-store|g' "$file" || return 1
+      ((INIR_V2_LEFTOVERS_REPAIRED++)) || true
+    fi
+  done
+
+  rules="$niri/config.d/30-window-rules.kdl"
+  if [[ -f "$rules" ]] && ! grep -Eqs '^[[:space:]]*draw-border-with-background[[:space:]]' "$niri/config.kdl" "$niri"/config.d/*.kdl; then
+    # the first window-rule with no match or exclude: the one every window takes
+    line="$(awk '
+      /^[[:space:]]*\/\// { next }
+      /^[[:space:]]*window-rule[[:space:]]*\{[[:space:]]*$/ { start = NR; scoped = 0; next }
+      start && /^[[:space:]]*(match|exclude)[[:space:]]/ { scoped = 1 }
+      start && /^[[:space:]]*\}[[:space:]]*$/ { if (!scoped) { print start; exit } start = 0 }
+    ' "$rules")"
+    if [[ -n "$line" ]]; then
+      sed -i "${line}a\\    draw-border-with-background false" "$rules" || return 1
+      ((INIR_V2_LEFTOVERS_REPAIRED++)) || true
     fi
   fi
 
-  mkdir -p "$applications_dir" "${XDG_CACHE_HOME:-$HOME/.cache}"
-  for name in inir inir-settings; do
-    source="${REPO_ROOT}/assets/applications/${name}.desktop"
-    [[ -f "$source" ]] || continue
-    target="${applications_dir}/${name}.desktop"
-    command="service restart"
-    [[ "$name" == "inir-settings" ]] && command="settings"
-    tmp="${XDG_CACHE_HOME:-$HOME/.cache}/${name}.desktop.$$"
-    sed "s|^Exec=.*|Exec=${launcher_target//&/\\&} ${command}|" "$source" > "$tmp" || { rm -f "$tmp"; return 1; }
-    if [[ ! -f "$target" ]] || ! cmp -s "$tmp" "$target"; then
-      cp -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
-      ((INIR_DESKTOP_INTEGRATION_CHANGED++)) || true
-    fi
-    rm -f "$tmp"
+  # the shell and its Settings window carry app id "inir-settings" (the welcome "inir") since 2.34: the rule that
+  # opens Settings at two thirds matched only org.quickshell (Niri's KDL and Umbriel's TOML spell it differently)
+  local old_id new_id
+  for file in "$rules" "${XDG_CONFIG_HOME:-$HOME/.config}/umbriel/config.d/30-window-rules.toml"; do
+    case "$file" in
+      *.kdl) old_id='app-id=r#"^org\.quickshell$"# title="^' new_id='app-id=r#"^(inir|inir-settings|org\.quickshell)$"# title="^' ;;
+      *) old_id='match.app_id = "^org\\.quickshell$"' new_id='match.app_id = "^(inir|inir-settings|org\\.quickshell)$"' ;;
+    esac
+    [[ -f "$file" ]] && grep -qF "$old_id" "$file" || continue
+    OLD="$old_id" NEW="$new_id" perl -0pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/g' "$file" || return 1
+    ((INIR_V2_LEFTOVERS_REPAIRED++)) || true
   done
+
+  # v2.33 floated picture-in-picture only for Firefox and Zen by app-id: Chromium browsers title it "Picture in
+  # picture" and Brave gave it no app-id (#302). The block exactly as v2.33 wrote it becomes the title rule.
+  if [[ -f "$rules" ]] && grep -qF 'match app-id=r#"firefox$"# title="^Picture-in-Picture$"' "$rules" \
+      && ! grep -qF 'picture.in.picture' "$rules"; then
+    perl -0pi -e 's{// Firefox / Zen: picture-in-picture window opens floating\.\nwindow-rule \{\n    match app-id=r#"firefox\$"# title="\^Picture-in-Picture\$"\n    open-floating true\n\}\nwindow-rule \{\n    match app-id=r#"zen\$"# title="\^Picture-in-Picture\$"\n    open-floating true\n\}}{// Picture-in-picture opens floating: Firefox and Zen title it "Picture-in-Picture", Chromium browsers\n// "Picture in picture" and, before Brave 1.96, with no app-id at all, so the title alone decides.\nwindow-rule {\n    match title=r#"(?i)^picture.in.picture\$"#\n    open-floating true\n}}' "$rules" || return 1
+    grep -qF 'picture.in.picture' "$rules" && { ((INIR_V2_LEFTOVERS_REPAIRED++)) || true; }
+  fi
+
+  # the opt-in Super-tap daemon ran a python file from ~/.local/bin; inir-accel runs it now
+  # (until accel is in place the old python keeps working, and the next update gets here)
+  accel="${XDG_DATA_HOME:-$HOME/.local/share}/inir/accel/current/inir-accel"
+  for file in "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/inir-super-overview.service" \
+      "${XDG_CONFIG_HOME:-$HOME/.config}/service/inir-super-overview/run"; do
+    if [[ -x "$accel" && -f "$file" ]] && grep -q 'inir_super_overview_daemon\.py' "$file"; then
+      line="$(printf '%s' "$accel" | sed 's/[&|\\]/\\&/g')"
+      sed -i "s|/usr/bin/env python3 .*inir_super_overview_daemon\.py'\\?|'${line}' super-overview-daemon|" "$file" || return 1
+      rm -f "$HOME/.local/bin/inir_super_overview_daemon.py"
+      if [[ "$file" == *.service ]]; then
+        systemctl --user daemon-reload >/dev/null 2>&1 && systemctl --user try-restart inir-super-overview.service >/dev/null 2>&1
+      elif command -v sv >/dev/null 2>&1 && sv status "${file%/run}" 2>/dev/null | grep -q '^run:'; then
+        sv restart "${file%/run}" >/dev/null 2>&1
+      fi
+      ((INIR_V2_LEFTOVERS_REPAIRED++)) || true
+    fi
+  done
+
+  if [[ -f "$conf" ]]; then
+    # the state file is the only sign of a v2 clock; keep it until jq can run
+    command -v jq >/dev/null 2>&1 || return 0
+    tmp="${conf}.inir-repair.$$"
+    if jq -e '.waffles.widgetsPanel | has("weatherHideLocation")' "$conf" >/dev/null 2>&1; then
+      jq '(.waffles.widgetsPanel.weatherHideLocation == true) as $hidden
+          | .weather.hideLocation = ((.weather.hideLocation // .bar.weather.hideLocation // false) or $hidden)
+          | del(.waffles.widgetsPanel.weatherHideLocation)' "$conf" >"$tmp" && mv "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
+      ((INIR_V2_LEFTOVERS_REPAIRED++)) || true
+    fi
+    if [[ -f "$state" ]] && ! grep -q '046-desktop-clock-full-strength' "$state" \
+        && jq -e '.background.widgets.clock.dim == 70' "$conf" >/dev/null 2>&1; then
+      jq '.background.widgets.clock.dim = 0' "$conf" >"$tmp" && mv "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
+      ((INIR_V2_LEFTOVERS_REPAIRED++)) || true
+    fi
+    repair_v2_shipped_wallpapers || return 1
+  fi
+  rm -f "$state"
+  return 0
+}
+
+# v2's welcome wizard set the wallpaper to a picture inside the shell's own files (assets/wallpapers/qs-niri.jpg), and
+# those pictures left the base: each one the config still names goes to the person's wallpaper folder (from their own
+# copy there, else from the checkout's history) and the config and the wallpaper state follow it. The update runs it
+# before the payload sync too, so the old shell moves to the copy before its picture goes.
+repair_v2_shipped_wallpapers() {
+  command -v jq >/dev/null 2>&1 || return 0
+  declare -F inir_config_file >/dev/null || source "${REPO_ROOT}/scripts/lib/config-path.sh"
+  local conf pictures dir path name dest rel commit tmp
+  local state="${XDG_STATE_HOME:-$HOME/.local/state}/quickshell/user/generated/wallpaper/path.txt"
+  conf="$(inir_config_file)"
+  [[ -f "$conf" ]] || return 0
+  tmp="${conf}.inir-repair.$$"
+  pictures="$(xdg-user-dir PICTURES 2>/dev/null || true)"
+  [[ -n "$pictures" && "$pictures" == /* && "$pictures" != "$HOME" ]] || pictures="$HOME/Pictures"
+  dir="$pictures/Wallpapers"
+  while IFS= read -r path; do
+    [[ -s "$path" ]] && continue
+    name="${path##*/}" dest="$dir/$name" rel="assets/wallpapers/${path##*/}"
+    if [[ ! -s "$dest" ]]; then
+      commit="$(git -C "$REPO_ROOT" rev-list -1 HEAD -- "$rel" 2>/dev/null || true)"
+      [[ -n "$commit" ]] && git -C "$REPO_ROOT" cat-file -e "${commit}^:$rel" 2>/dev/null || continue
+      mkdir -p "$dir" || return 1
+      git -C "$REPO_ROOT" show "${commit}^:$rel" >"$dest.tmp" && mv "$dest.tmp" "$dest" || { rm -f "$dest.tmp"; return 1; }
+    fi
+    jq --arg from "$path" --arg to "$dest" 'walk(if type == "string" then (split($from) | join($to)) else . end)' \
+      "$conf" >"$tmp" && mv "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
+    [[ -f "$state" && "$(<"$state")" == *"$path"* ]] && printf '%s' "$dest" >"$state"
+    ((INIR_V2_LEFTOVERS_REPAIRED++)) || true
+  done < <(grep -oE '(file://)?/[^"]*/quickshell/(inir|ii)/assets/wallpapers/[^"/]+' "$conf" | sed 's|^file://||' | sort -u)
+  return 0
+}
+
+sync_user_desktop_integration_from_repo() {
+  INIR_DESKTOP_INTEGRATION_CHANGED="$(inir_native_cli integration desktop-integration "$REPO_ROOT")"
 }
 
 function niri_can_resolve_launcher_dir(){
@@ -395,50 +461,8 @@ function niri_can_resolve_launcher_dir(){
   esac
 }
 
-function backup_clashing_targets(){
-  local source_dir="$1"
-  local target_dir="$2"
-  local backup_dir="$3"
-  local -a ignored_list=("${@:4}")
-
-  local clash_list=()
-  local source_list=($(ls -A "$source_dir" 2>/dev/null))
-  local target_list=($(ls -A "$target_dir" 2>/dev/null))
-  local -A target_map
-  for i in "${target_list[@]}"; do
-    target_map["$i"]=1
-  done
-  for i in "${source_list[@]}"; do
-    if [[ -n "${target_map[$i]}" ]]; then
-      clash_list+=("$i")
-    fi
-  done
-
-  local args_includes=()
-  for i in "${clash_list[@]}"; do
-    if [[ -d "$target_dir/$i" ]]; then
-      args_includes+=(--include="/$i/")
-      args_includes+=(--include="/$i/**")
-    else
-      args_includes+=(--include="/$i")
-    fi
-  done
-  args_includes+=(--exclude='*')
-
-  if [ ${#clash_list[@]} -gt 0 ]; then
-    x mkdir -p $backup_dir
-    x rsync -av --progress "${args_includes[@]}" "$target_dir/" "$backup_dir/"
-  fi
-}
-
-function dedup_and_sort_listfile(){
-  if ! test -f "$1"; then
-    echo "File not found: $1" >&2; return 2
-  else
-    temp="$(mktemp)"
-    sort -u -- "$1" > "$temp"
-    mv -f -- "$temp" "$2"
-  fi
+backup_clashing_targets() {
+  inir_native_cli install-files backup-clashes "$1" "$2" "$3"
 }
 
 # Intelligent privilege escalation: sudo for terminal, pkexec for graphical/IPC mode
@@ -458,6 +482,18 @@ function elevate() {
     # Fallback to sudo (will likely fail without terminal, but try anyway)
     sudo "$@"
   fi
+}
+
+# A fingerprint-only PAM stack must be installed in the system trust boundary.
+# Existing administrator policy is never overwritten, and missing optional
+# biometric support must not prevent password unlock or unattended updates.
+function setup_fingerprint_pam() {
+  command -v fprintd-list >/dev/null 2>&1 || return 0
+  [[ -f /etc/pam.d/inir-fprintd ]] && return 0
+  if ! can_elevate || ! elevate install -o root -g root -m 0644 "$REPO_ROOT/sdata/pam/inir-fprintd" /etc/pam.d/inir-fprintd; then
+    log_warning "Fingerprint PAM service not installed; password unlock remains available. Run setup again with system authorization."
+  fi
+  return 0
 }
 
 # Check if we can elevate privileges (either via terminal sudo or pkexec)
@@ -555,6 +591,16 @@ repair_legacy_quickshell_malloc_environment() {
 # A systemctl binary alone does not prove the user manager is usable. The socket exists only while the manager
 # runs: a probe that times out is a busy manager, still systemd. Reading it as runit would move a systemd host
 # to runsvdir and strip its import-environment line.
+# Render the repo-copy unit consistently for installation and rollback.
+function render_inir_user_service() {
+    local asset="$1" launcher="$2"
+    launcher="${launcher//\\/\\\\}"
+    launcher="${launcher//&/\\&}"
+    launcher="${launcher//|/\\|}"
+    sed -e "s|^ExecStart=.*|ExecStart=${launcher} run --session|" \
+        -e "s|^ExecStopPost=-.*|ExecStopPost=-${launcher} cleanup-orphans|" "$asset"
+}
+
 function has_usable_systemd_user_manager() {
   [[ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/private" ]] || return 1
   timeout 3s systemctl --user show-environment >/dev/null 2>&1
@@ -571,32 +617,6 @@ has_active_turnstile() {
   pgrep -x turnstiled >/dev/null 2>&1
 }
 
-configure_turnstile_user_services() {
-  local service_root="${XDG_CONFIG_HOME:-$HOME/.config}/service"
-  local examples="${INIR_TURNSTILE_EXAMPLES:-/usr/share/examples/turnstile}"
-  local target
-
-  [[ -f "$examples/dbus.run" && -f "$examples/dbus.check" ]] || {
-    printf 'Turnstile D-Bus examples not found in %s\n' "$examples" >&2
-    return 1
-  }
-
-  mkdir -p "$service_root/dbus" "$service_root/turnstile-ready"
-  for target in run check; do
-    install -m 755 "$examples/dbus.$target" "$service_root/dbus/$target"
-  done
-
-  local ready_conf="$service_root/turnstile-ready/conf"
-  touch "$ready_conf"
-  if ! grep -Eq '^core_services=.*dbus' "$ready_conf"; then
-    if grep -q '^core_services=' "$ready_conf"; then
-      sed -i -E 's/^core_services="([^"]*)"/core_services="\1 dbus"/' "$ready_conf"
-    else
-      printf 'core_services="dbus"\n' >> "$ready_conf"
-    fi
-  fi
-}
-
 inir_supervisor() {
   if has_usable_systemd_user_manager; then
     printf 'systemd\n'
@@ -605,6 +625,26 @@ inir_supervisor() {
   else
     printf 'runsvdir\n'
   fi
+}
+
+# elogind's runit service mounts /run/user before starting it, but D-Bus can start elogind first: that later mount
+# hides every /run/user/<uid> and logins hang on turnstile. Mounted at stage 1, the order stops mattering.
+ensure_void_elogind_mounts() {
+  [[ "${OS_GROUP_ID:-}" == void && -d /etc/runit/core-services && -e /etc/sv/elogind ]] || return 0
+  local target=/etc/runit/core-services/90-inir-elogind.sh tmp rc
+  tmp=$(mktemp) || return 1
+  cat >"$tmp" <<'EOF'
+# iNiR: the mounts elogind's runit service makes, done before any service can start elogind through D-Bus
+mkdir -p /sys/fs/cgroup/elogind
+mountpoint -q /sys/fs/cgroup/elogind || mount -t cgroup -o none,name=elogind cgroup /sys/fs/cgroup/elogind
+for _inir_d in /run/systemd /run/user; do
+  mountpoint -q "$_inir_d" || { mkdir -p "$_inir_d" && mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 none "$_inir_d"; }
+done
+unset _inir_d
+EOF
+  if cmp -s "$tmp" "$target"; then rm -f "$tmp"; return 0; fi
+  elevate install -Dm644 "$tmp" "$target"; rc=$?
+  rm -f "$tmp"; return $rc
 }
 
 configure_void_ydotool_uinput() {
@@ -625,16 +665,8 @@ configure_void_ydotool_uinput() {
 
   if [[ "${ask:-true}" != true ]] \
       || tui_confirm "Configure uinput permissions for ydotool?" "yes"; then
-    if elevate sh -c 'mkdir -p /etc/udev/rules.d && printf "%s\n" uinput > /etc/modules-load.d/inir-ydotool.conf && printf "%s\n" '\''KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"'\'' > /etc/udev/rules.d/80-inir-ydotool.rules && udevadm control --reload-rules && modprobe uinput && udevadm trigger --name-match=uinput && udevadm settle'; then
-      if [[ -c /dev/uinput ]] \
-          && [[ "$(stat -c %G /dev/uinput 2>/dev/null)" == input ]] \
-          && [[ "$(stat -c %a /dev/uinput 2>/dev/null)" == 660 ]]; then
-        log_success "ydotool uinput permissions configured"
-        return 0
-      fi
-    fi
-    log_warning "Could not configure ydotool uinput permissions"
-    return 1
+    USE_ELEVATE="${USE_ELEVATE:-false}" inir_native_cli setup-services uinput
+    return
   fi
 
   log_info "Configure ydotool with: echo uinput | sudo tee /etc/modules-load.d/inir-ydotool.conf"
@@ -718,13 +750,7 @@ configure_void_sddm_service() {
     return 0
   fi
 
-  if elevate ln -s "$service_dir" "$service_link"; then
-    log_success "SDDM display manager enabled for this boot and future boots"
-    return 0
-  fi
-
-  log_warning "Could not enable SDDM display manager"
-  return 1
+  USE_ELEVATE="${USE_ELEVATE:-false}" inir_native_cli setup-services void-sddm
 }
 
 # Migrate network ownership atomically so failed activation can restore the previous services.
@@ -734,7 +760,7 @@ configure_void_networkmanager_service() {
   local service_dir="${INIR_NETWORKMANAGER_SERVICE_DIR:-/etc/sv/NetworkManager}"
   local service_root="${INIR_RUNIT_SERVICE_ROOT:-/var/service}"
   local service_link="${service_root}/NetworkManager"
-  local competitor link index rollback_index
+  local competitor link index
   local networkmanager_enabled=false
   local -a competitors=(dhcpcd wpa_supplicant wicd)
   local -a enabled_links=()
@@ -784,15 +810,6 @@ configure_void_networkmanager_service() {
       fi
     fi
 
-    for index in "${!enabled_links[@]}"; do
-      if ! elevate rm -f -- "${enabled_links[$index]}"; then
-        for ((rollback_index = 0; rollback_index < index; rollback_index++)); do
-          elevate ln -s "${enabled_targets[$rollback_index]}" "${enabled_links[$rollback_index]}" >/dev/null 2>&1 || true
-        done
-        log_warning "Could not disable the existing Void network services; restored previous service links"
-        return 1
-      fi
-    done
   elif [[ "$networkmanager_enabled" != true ]]; then
     if [[ "${ask:-true}" != true && "${assume_yes:-false}" != true ]]; then
       log_info "NetworkManager left disabled in non-interactive mode"
@@ -805,334 +822,25 @@ configure_void_networkmanager_service() {
     fi
   fi
 
-  if [[ "$networkmanager_enabled" != true ]] && ! elevate ln -s "$service_dir" "$service_link"; then
-    for rollback_index in "${!enabled_links[@]}"; do
-      elevate ln -s "${enabled_targets[$rollback_index]}" "${enabled_links[$rollback_index]}" >/dev/null 2>&1 || true
-    done
-    log_warning "Could not enable NetworkManager; restored previous Void network service links"
-    return 1
-  fi
-
-  if [[ ${#enabled_links[@]} -gt 0 ]]; then
-    log_success "NetworkManager enabled; competing Void network services disabled"
-    log_info "Reconnect through NetworkManager if the active connection does not transfer automatically"
-  else
-    log_success "NetworkManager runit service enabled"
-  fi
-  return 0
+  local -a approved=()
+  for index in "${!enabled_links[@]}"; do
+    approved+=("${enabled_links[$index]}" "${enabled_targets[$index]}")
+  done
+  USE_ELEVATE="${USE_ELEVATE:-false}" inir_native_cli setup-services void-network "${approved[@]}"
 }
 
 # Install only iNiR-owned service files; never replace a local WARP service.
 configure_void_warp_service() {
   [[ "${OS_GROUP_ID:-}" == void ]] || return 0
   [[ -x /usr/local/bin/warp-svc ]] || return 0
-
-  local run_file=/etc/sv/warp-svc/run
-  local log_run_file=/etc/sv/warp-svc/log/run
-  local service_link=/var/service/warp-svc
-  local temp_dir run_tmp log_tmp
-  if [[ -e /etc/sv/warp-svc && ! -f "$run_file" ]]; then
-    log_warning "Existing WARP service directory is not managed by iNiR; leaving it unchanged"
-    return 0
-  fi
-  if [[ -e "$run_file" ]] && ! grep -q '^# Managed by iNiR\.' "$run_file"; then
-    log_warning "Existing WARP service is not managed by iNiR; leaving it unchanged"
-    return 0
-  fi
-  if [[ -e "$service_link" || -L "$service_link" ]] \
-      && [[ ! -L "$service_link" || "$(readlink "$service_link")" != /etc/sv/warp-svc ]]; then
-    log_warning "Existing WARP service link is not managed by iNiR; leaving it unchanged"
-    return 0
-  fi
-  if [[ -e "$log_run_file" ]] && ! grep -q '^# Managed by iNiR\.' "$log_run_file"; then
-    if [[ ! -x "$log_run_file" ]]; then
-      log_warning "Existing WARP logger is not managed by iNiR and is not executable; leaving it unchanged"
-      return 0
-    fi
-    log_info "Keeping existing custom WARP runit logger"
-  fi
-  if [[ -f "$run_file" ]] && grep -q '^# Managed by iNiR\.' "$run_file" \
-      && [[ -x "$log_run_file" ]] \
-      && [[ -L "$service_link" ]] && [[ "$(readlink "$service_link")" == /etc/sv/warp-svc ]]; then
-    log_success "Cloudflare WARP runit service already enabled"
-    return 0
-  fi
-
+  local rc=0
+  inir_native_cli void-warp service check || rc=$?
+  [[ $rc == 10 ]] || return "$rc"
   if [[ "${ask:-true}" != true ]] || tui_confirm "Enable Cloudflare WARP system service?" "yes"; then
-    temp_dir="$(mktemp -d)" || return 1
-    run_tmp="$temp_dir/run"
-    log_tmp="$temp_dir/log-run"
-    printf '%s\n' '#!/bin/sh' '# Managed by iNiR.' \
-      'mkdir -p /var/lib/cloudflare-warp /run/cloudflare-warp /var/log/cloudflare-warp' \
-      'exec /usr/local/bin/warp-svc' > "$run_tmp"
-    printf '%s\n' '#!/bin/sh' '# Managed by iNiR.' \
-      'exec vlogger -t warp-svc -p daemon' > "$log_tmp"
-    if elevate mkdir -p /etc/sv/warp-svc/log /var/lib/cloudflare-warp /run/cloudflare-warp /var/log/cloudflare-warp \
-        && elevate install -m 0755 "$run_tmp" "$run_file" \
-        && {
-          if [[ ! -e "$log_run_file" ]] || grep -q '^# Managed by iNiR\.' "$log_run_file"; then
-            elevate install -m 0755 "$log_tmp" "$log_run_file"
-          else
-            true
-          fi
-        } \
-        && elevate ln -sfn /etc/sv/warp-svc "$service_link"; then
-      rm -rf "$temp_dir"
-      if command -v sv >/dev/null 2>&1 && [[ -L "$service_link" ]]; then
-        elevate sv exit "$service_link" >/dev/null 2>&1 || true
-      fi
-      log_success "Cloudflare WARP runit service enabled"
-    else
-      rm -rf "$temp_dir"
-      log_warning "Could not enable Cloudflare WARP runit service"
-      return 1
-    fi
-  else
-    log_info "Enable Cloudflare WARP with: sudo ln -s /etc/sv/warp-svc /var/service/"
-  fi
-}
-
-# Void does not activate PipeWire user services; only replace files marked as iNiR-owned.
-reconcile_audio_user_services() {
-  local supervisor="$1"
-  local service_root="${XDG_CONFIG_HOME:-$HOME/.config}/service"
-  local svc svc_dir run_file bin bin_quoted
-  local failed=0
-
-  for svc in pipewire wireplumber pipewire-pulse; do
-    svc_dir="$service_root/$svc"
-    run_file="$svc_dir/run"
-    if [[ "$supervisor" == systemd ]]; then
-      if [[ -f "$run_file" ]] && grep -q '^# Managed by iNiR\.' "$run_file"; then
-        command -v sv >/dev/null 2>&1 && sv down "$svc_dir" >/dev/null 2>&1 || true
-        rm -rf "$svc_dir" || failed=1
-      fi
-      continue
-    fi
-    bin="$(command -v "$svc" 2>/dev/null || true)"
-    if [[ -z "$bin" ]]; then
-      if [[ -f "$run_file" ]] && grep -q '^# Managed by iNiR\.' "$run_file"; then
-        rm -rf "$svc_dir" || failed=1
-      fi
-      continue
-    fi
-    if [[ -f "$run_file" ]] && ! grep -q '^# Managed by iNiR\.' "$run_file"; then
-      continue
-    fi
-    mkdir -p "$svc_dir" || {
-      failed=1
-      continue
-    }
-    bin_quoted="$(printf '%s' "$bin" | sed "s/'/'\\\\''/g")"
-    if [[ "$supervisor" == turnstile ]]; then
-      printf '#!/bin/sh\n# Managed by iNiR.\nexec chpst -e "$TURNSTILE_ENV_DIR" '\''%s'\''\n' "$bin_quoted" > "$run_file" || failed=1
-    else
-      printf '#!/bin/sh\n# Managed by iNiR.\nexec '\''%s'\''\n' "$bin_quoted" > "$run_file" || failed=1
-    fi
-    chmod +x "$run_file" || failed=1
-  done
-  return "$failed"
-}
-
-reconcile_ydotool_user_service() {
-  local supervisor="$1"
-  local enabled="${2:-true}"
-  local service_root="${XDG_CONFIG_HOME:-$HOME/.config}/service"
-  local service_dir="$service_root/ydotool"
-  local run_file="$service_dir/run"
-  local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-  local unit_file="$unit_dir/ydotool.service"
-  local wants_link="$unit_dir/default.target.wants/ydotool.service"
-  local bin version service_changed=false
-  bin="$(command -v ydotoold 2>/dev/null || true)"
-  version="$(ydotoold --version 2>/dev/null || true)"
-
-  if [[ "$enabled" != true || -z "$bin" ]]; then
-    if [[ -f "$run_file" ]] && grep -q '^# Managed by iNiR\.' "$run_file"; then
-      command -v sv >/dev/null 2>&1 && sv down "$service_dir" >/dev/null 2>&1 || true
-      rm -rf "$service_dir"
-    fi
-    if [[ -f "$unit_file" ]] && grep -q '^# Managed by iNiR\.' "$unit_file"; then
-      has_usable_systemd_user_manager && systemctl --user disable --now ydotool.service >/dev/null 2>&1 || true
-      rm -f "$unit_file" "$wants_link"
-    fi
-    return 0
-  fi
-
-  if [[ "$supervisor" == systemd ]]; then
-    if [[ -f "$run_file" ]] && grep -q '^# Managed by iNiR\.' "$run_file"; then
-      command -v sv >/dev/null 2>&1 && sv down "$service_dir" >/dev/null 2>&1 || true
-      rm -rf "$service_dir"
-    fi
-    if [[ -f "$unit_file" ]] && grep -q '^# Managed by iNiR\.' "$unit_file" \
-        && ! grep -Fxq "# Version: $version" "$unit_file"; then
-      service_changed=true
-    fi
-    if [[ ! -f "$unit_file" ]] || grep -q '^# Managed by iNiR\.' "$unit_file"; then
-      mkdir -p "$unit_dir"
-      printf '# Managed by iNiR.\n# Version: %s\n[Unit]\nDescription=ydotool input daemon\n\n[Service]\nExecStart=%s\nRestart=always\n\n[Install]\nWantedBy=default.target\n' "$version" "$bin" > "$unit_file" || return 1
-    fi
-    if ! systemctl --user daemon-reload >/dev/null 2>&1 \
-        || ! systemctl --user enable --now ydotool.service >/dev/null 2>&1; then
-      return 1
-    fi
-    if $service_changed; then
-      systemctl --user restart ydotool.service >/dev/null 2>&1 || return 1
-    fi
-    return
-  fi
-
-  if [[ -f "$unit_file" ]] && grep -q '^# Managed by iNiR\.' "$unit_file"; then
-    rm -f "$unit_file" "$wants_link"
-  fi
-  if [[ -f "$run_file" ]] && ! grep -q '^# Managed by iNiR\.' "$run_file"; then
-    return 0
-  fi
-  if [[ -f "$run_file" ]] && ! grep -Fxq "# Version: $version" "$run_file"; then
-    service_changed=true
-  fi
-  mkdir -p "$service_dir" || return 1
-  if [[ "$supervisor" == turnstile ]]; then
-    printf '#!/bin/sh\n# Managed by iNiR.\n# Version: %s\nexec chpst -e "$TURNSTILE_ENV_DIR" %s\n' "$version" "$bin" > "$run_file" || return 1
-  else
-    printf '#!/bin/sh\n# Managed by iNiR.\n# Version: %s\nexec %s\n' "$version" "$bin" > "$run_file" || return 1
-  fi
-  chmod +x "$run_file" || return 1
-  if $service_changed && command -v sv >/dev/null 2>&1 \
-      && sv status "$service_dir" 2>/dev/null | grep -q '^run:'; then
-    sv restart "$service_dir" >/dev/null 2>&1 || return 1
+    inir_native_cli void-warp service enable || return 1
   fi
 }
 
 reconcile_inir_supervisor() {
-  local launcher_path="${XDG_BIN_HOME:-$HOME/.local/bin}/inir"
-  local runit_service_dir="${XDG_CONFIG_HOME:-$HOME/.config}/service/inir"
-  local runit_run_file="${runit_service_dir}/run"
-  local xembed_service_dir="${XDG_CONFIG_HOME:-$HOME/.config}/service/inir-xembedsniproxy"
-  local xembed_run_file="${xembed_service_dir}/run"
-  local startup_target="${XDG_CONFIG_HOME:-$HOME/.config}/niri/config.d/50-startup.kdl"
-  [[ -f "$startup_target" ]] || startup_target="${XDG_CONFIG_HOME:-$HOME/.config}/niri/config.kdl"
-
-  local supervisor
-  supervisor="$(inir_supervisor)"
-
-  if [[ -x "$launcher_path" ]]; then
-    mkdir -p "$runit_service_dir"
-    local launcher_quoted
-    launcher_quoted="$(printf '%s' "$launcher_path" | sed "s/'/'\\\\''/g")"
-    if [[ "$supervisor" == turnstile ]]; then
-      # Turnstile is outside seat0; its shell polkit listener is rejected as the wrong session.
-      printf "#!/bin/sh\nexec chpst -e \"\$TURNSTILE_ENV_DIR\" /usr/bin/env QS_DISABLE_POLKIT=1 '%s' run --session\n" "$launcher_quoted" > "$runit_run_file"
-    else
-      printf "#!/bin/sh\nexec '%s' run --session\n" "$launcher_quoted" > "$runit_run_file"
-    fi
-    chmod +x "$runit_run_file"
-  fi
-  if [[ "$supervisor" != systemd ]]; then
-    if command -v xembedsniproxy >/dev/null 2>&1; then
-      mkdir -p "$xembed_service_dir"
-      if [[ "$supervisor" == turnstile ]]; then
-        cat > "$xembed_run_file" <<'RUN_EOF'
-#!/bin/sh
-# Managed by iNiR.
-exec chpst -e "$TURNSTILE_ENV_DIR" sh -c '
-  [ -n "${DISPLAY:-}" ] || exec pause
-  xembed_bin="$(command -v xembedsniproxy 2>/dev/null || true)"
-  [ -n "$xembed_bin" ] || exec pause
-  exec env QT_NO_XDG_DESKTOP_PORTAL=1 QT_QPA_PLATFORM=xcb "$xembed_bin"
-'
-RUN_EOF
-      else
-        cat > "$xembed_run_file" <<'RUN_EOF'
-#!/bin/sh
-# Managed by iNiR.
-[ -n "${DISPLAY:-}" ] || exec pause
-xembed_bin="$(command -v xembedsniproxy 2>/dev/null || true)"
-[ -n "$xembed_bin" ] || exec pause
-exec env QT_NO_XDG_DESKTOP_PORTAL=1 QT_QPA_PLATFORM=xcb "$xembed_bin"
-RUN_EOF
-      fi
-      chmod +x "$xembed_run_file"
-    fi
-  elif [[ -f "$xembed_run_file" ]] && grep -q '^# Managed by iNiR\.' "$xembed_run_file"; then
-    command -v sv >/dev/null 2>&1 && sv down "$xembed_service_dir" >/dev/null 2>&1 || true
-    rm -rf "$xembed_service_dir"
-  fi
-  if [[ "$supervisor" == turnstile ]] && ! configure_turnstile_user_services; then
-    return 1
-  fi
-  reconcile_audio_user_services "$supervisor" || return 1
-  if [[ "${OS_GROUP_ID:-}" == void ]]; then
-    reconcile_ydotool_user_service "$supervisor" "${INSTALL_TOOLKIT:-true}" || return 1
-  fi
-
-  update_inir_startup_supervisor() {
-    local file="$1"
-    local supervisor="$2"
-    python3 - "$file" "$supervisor" <<'PY'
-from pathlib import Path
-import re
-import sys
-
-path = Path(sys.argv[1])
-supervisor = sys.argv[2]
-text = path.read_text()
-
-text = re.sub(
-    r'(?ms)^[ \t]*// BEGIN inir-(?:systemd-environment|runsvdir-fallback|turnstile-environment)\n'
-    r'.*?^[ \t]*// END inir-(?:systemd-environment|runsvdir-fallback|turnstile-environment)\n?',
-    '',
-    text,
-)
-text = re.sub(r'(?m)^[ \t]*spawn-sh-at-startup.*runsvdir.*\n?', '', text)
-text = re.sub(
-    r'(?m)^[ \t]*spawn-at-startup "bash" "-c" '
-    r'"systemctl --user import-environment XDG_MENU_PREFIX && kbuildsycoca6"\n?',
-    '',
-    text,
-)
-# Remove all supervisor comment variants.
-text = re.sub(
-    r'(?m)^[ \t]*// iNiR is managed by the (?:user systemd service \(inir\.service\)|runit user service \(service/inir\)|turnstile user service \(service/inir\))\.\n'
-    r'^[ \t]*// Do not add a compositor startup entry here or you\'ll get two shells\.\n?',
-    '',
-    text,
-)
-
-if supervisor == "systemd":
-    supervisor_comment = '''// iNiR is managed by the user systemd service (inir.service).
-// Do not add a compositor startup entry here or you'll get two shells.'''
-    block = '''// BEGIN inir-systemd-environment
-// Export XDG_MENU_PREFIX into the systemd user session and rebuild the
-// sycoca database so KDE/Qt apps see the correct .desktop entries.
-spawn-at-startup "bash" "-c" "systemctl --user import-environment XDG_MENU_PREFIX && kbuildsycoca6"
-// END inir-systemd-environment'''
-elif supervisor == "runsvdir":
-    supervisor_comment = '''// iNiR is managed by the runit user service (service/inir).
-// Do not add a compositor startup entry here or you'll get two shells.'''
-    block = '''// BEGIN inir-runsvdir-fallback
-// iNiR shell supervisor (runsvdir fallback for non-systemd).
-// Do not add a compositor startup entry here or you'll get two shells.
-spawn-sh-at-startup "exec runsvdir ~/.config/service"
-// END inir-runsvdir-fallback'''
-else:
-    supervisor_comment = '''// iNiR is managed by the turnstile user service (service/inir).
-// Do not add a compositor startup entry here or you'll get two shells.'''
-    block = r'''// BEGIN inir-turnstile-environment
-// Publish Niri's session environment to Turnstile-managed user services.
-spawn-sh-at-startup "export PATH=\"$HOME/.local/bin:$PATH\"; export INIR_VENV=\"$HOME/.local/state/quickshell/.venv\"; export ILLOGICAL_IMPULSE_VIRTUAL_ENV=\"$INIR_VENV\"; if command -v turnstile-update-runit-env >/dev/null 2>&1 && [ -n \"${WAYLAND_DISPLAY:-}\" ] && [ -n \"${XDG_RUNTIME_DIR:-}\" ] && [ -n \"${DBUS_SESSION_BUS_ADDRESS:-}\" ]; then turnstile-update-runit-env PATH INIR_VENV ILLOGICAL_IMPULSE_VIRTUAL_ENV WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS NIRI_SOCKET; if command -v sv >/dev/null 2>&1 && [ -d \"$HOME/.config/service/inir\" ]; then sv restart \"$HOME/.config/service/inir\" >/dev/null 2>&1 || true; fi; fi"
-// The shell runs outside this session on Turnstile (QS_DISABLE_POLKIT=1), so Niri starts the agent that answers password prompts.
-spawn-sh-at-startup "for agent in /usr/libexec/polkit-gnome-authentication-agent-1 /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1; do if [ -x \"$agent\" ]; then exec \"$agent\"; fi; done"
-// END inir-turnstile-environment'''
-
-suffix = f"\n\n{supervisor_comment}\n"
-if block:
-    suffix += f"\n{block}\n"
-path.write_text(text.rstrip() + suffix)
-PY
-  }
-
-  [[ -f "$startup_target" ]] && update_inir_startup_supervisor "$startup_target" "$supervisor"
-  printf '%s\n' "$supervisor"
-  return 0
+  inir_native_cli setup-supervisor "$(inir_supervisor)" "${OS_GROUP_ID:-}" "${INSTALL_TOOLKIT:-true}"
 }

@@ -22,6 +22,8 @@ Singleton {
     id: root
     property string filePath: Directories.generatedMaterialThemePath
     property bool ready: false
+    signal aboutToApplyColors()
+    signal recoloured()
 
     // Set to true ONLY when a variant generation process exits successfully.
     // Consumed by the next applyColors call. Unlike the old _schemeVariantPending
@@ -43,20 +45,24 @@ Singleton {
         return "#" + ((1 << 24) | (Math.round(c.r * 255) << 16) | (Math.round(c.g * 255) << 8) | Math.round(c.b * 255)).toString(16).slice(1)
     }
 
-    // Toggle dark/light mode by running switchwall.sh with --mode and scheduling a reload.
+    // A manual mode choice is persisted before the shared auto generator runs.
     function setDarkMode(dark: bool): void {
         Config.setNestedValue("appearance.customTheme.darkmode", dark)
         // A switch by hand is the last word: the wallpaper's brightness would decide again on the very next regeneration
         // (the seed of the new mode starts one) and undo it. The Settings switch shows it off; the person turns it back on.
         if (Config.options?.appearance?.wallpaperTheming?.autoDarkLightMode ?? false)
             Config.setNestedValue("appearance.wallpaperTheming.autoDarkLightMode", false)
-        // A scheme iRiS was told to keep is the mode: leaving it behind would put the shell and the apps in different ones on the next regeneration.
-        const scheme = String(Config.options?.iris?.appearance?.scheme ?? "auto")
-        if ((Config.options?.panelFamily ?? "ii") === "iris" && scheme !== "auto")
-            Config.setNestedValue("iris.appearance.scheme", dark ? "dark" : scheme === "ink" ? "ink" : "light")
-        darkModeProc.command = [
-            "/usr/bin/bash",
-            Directories.wallpaperSwitchScriptPath,
+        // A scheme the family was told to keep is the mode: leaving it behind would put the shell and the apps in different
+        // ones on the next regeneration. A light scheme by another name (iRiS's ink) stays itself.
+        const schemeKey = Plugins.settingKey(Plugins.active, "scheme")
+        const scheme = String(Plugins.setting(Plugins.active, "scheme", "auto"))
+        if (schemeKey.length > 0 && scheme !== "auto")
+            Config.setNestedValue(schemeKey, dark ? "dark" : scheme === "dark" ? "light" : scheme)
+        if (root.isAutoTheme) {
+            ThemeService.regenerateAutoTheme()
+            return
+        }
+        darkModeProc.command = [...Directories.wallpaperSwitchCommand,
             "--mode", dark ? "dark" : "light",
             "--noswitch"
         ]
@@ -72,9 +78,7 @@ Singleton {
         // Clear any stale force flag from a previous run
         root._forceApply = false
         Config.setNestedValue("appearance.palette.accentColor", seedColor)
-        schemeVariantProc.command = [
-            "/usr/bin/bash",
-            Directories.wallpaperSwitchScriptPath,
+        schemeVariantProc.command = [...Directories.wallpaperSwitchCommand,
             "--noswitch",
             "--skip-accent-write",
             "--color", seedColor,
@@ -150,25 +154,152 @@ Singleton {
         root._forceApply = false
 
         _log("[MaterialThemeLoader] Applying", Object.keys(json).length, "color keys, bg:", json.background, "primary:", json.primary)
+        // Every role is worked out first and written once, only if it moved: secondary and tertiary used to be set raw
+        // and then harmonized, so even a re-read of the same file restyled the whole shell twice.
+        const next = {}
         for (const key in json) {
-            if (json.hasOwnProperty(key)) {
-                const camelCaseKey = key.replace(/_([a-z])/g, (g) => g[1].toUpperCase())
-                const noPrefix = camelCaseKey.startsWith("term") || camelCaseKey === "darkmode" || camelCaseKey === "transparent"
-                const m3Key = noPrefix ? camelCaseKey : `m3${camelCaseKey}`
-                if (Appearance.m3colors[m3Key] === undefined)
-                    continue
-                Appearance.m3colors[m3Key] = json[key]
+            if (!json.hasOwnProperty(key)) continue
+            const camelCaseKey = key.replace(/_([a-z])/g, (g) => g[1].toUpperCase())
+            if (camelCaseKey === "darkmode") continue
+            const noPrefix = camelCaseKey.startsWith("term") || camelCaseKey === "transparent"
+            const m3Key = noPrefix ? camelCaseKey : `m3${camelCaseKey}`
+            if (Appearance.m3colors[m3Key] !== undefined)
+                next[m3Key] = json[key]
+        }
+        if (root.swapAccents)
+            root.swapAccentRoles(next)
+        root.harmonize(next)
+        let anyChanged = false
+        for (const key in next) {
+            const now = Appearance.m3colors[key]
+            const same = typeof now === "boolean" ? now === Boolean(next[key]) : Qt.colorEqual(now, next[key])
+            if (!same) {
+                anyChanged = true
+                break
             }
         }
-        
-        if (typeof json.darkmode === "boolean") {
-            Appearance.m3colors.darkmode = json.darkmode
-        } else if (typeof json.darkmode === "string") {
-            Appearance.m3colors.darkmode = json.darkmode === "true"
-        } else {
-            Appearance.m3colors.darkmode = (Appearance.m3colors.m3background.hslLightness < 0.5)
+        const dark = typeof json.darkmode === "boolean" ? json.darkmode
+            : typeof json.darkmode === "string" ? json.darkmode === "true"
+            : Qt.color(json.background).hslLightness < 0.5
+        if (Appearance.m3colors.darkmode !== dark)
+            anyChanged = true
+        // A surface may hold the new colours while it snapshots the old ones (PaletteFade). The first load never does.
+        if (anyChanged && root.ready && !root._pendingColors)
+            root.aboutToApplyColors()
+        if (root.ready && root._recolourHolds > 0) {
+            root._pendingColors = { next: next, dark: dark }
+            recolourFailsafe.restart()
+            return
         }
+        root._commitColors(next, dark)
+    }
+
+    // Counted: the colours land when the last holder lets go (or the failsafe fires).
+    property int _recolourHolds: 0
+    property var _pendingColors: null
+    function holdRecolour(): void {
+        root._recolourHolds++
+    }
+    function releaseRecolour(): void {
+        if (root._recolourHolds > 0)
+            root._recolourHolds--
+        if (root._recolourHolds === 0)
+            root._flushColors()
+    }
+    function _flushColors(): void {
+        recolourFailsafe.stop()
+        const pending = root._pendingColors
+        root._pendingColors = null
+        if (pending)
+            root._commitColors(pending.next, pending.dark)
+    }
+    Timer {
+        id: recolourFailsafe
+        interval: 150
+        onTriggered: {
+            root._recolourHolds = 0
+            root._flushColors()
+        }
+    }
+
+    function _commitColors(next, dark) {
+        let changed = false
+        for (const key in next) {
+            const now = Appearance.m3colors[key]
+            const same = typeof now === "boolean" ? now === Boolean(next[key]) : Qt.colorEqual(now, next[key])
+            if (same) continue
+            Appearance.m3colors[key] = next[key]
+            changed = true
+        }
+
+        if (Appearance.m3colors.darkmode !== dark) Appearance.m3colors.darkmode = dark
+        root.ready = true
+        if (changed) root.recoloured()
         _log("[MaterialThemeLoader] Colors applied successfully, darkmode:", Appearance.m3colors.darkmode)
+    }
+
+    // One family of colour (appearance.palette.harmony "accent"): the secondary and tertiary roles keep their tone and
+    // saturation but move next to the accent's hue, a step cool and a step warm. A wallpaper scheme often puts tertiary
+    // a quadrant away, and a blue card beside a red one made the widgets, chips and buttons look unrelated.
+    readonly property string harmony: Config.options?.appearance?.palette?.harmony ?? "accent"
+    onHarmonyChanged: {
+        const content = themeFileView.text()
+        if (!root.isAutoTheme || !content) return
+        root._forceApply = true
+        root.applyColors(content)
+    }
+    // Swapped (appearance.palette.swapAccents), the accent and the scheme's third colour trade roles, every tone with
+    // them, so the wallpaper's second colour leads. Before harmony, which then gathers the rest around the new accent.
+    // The shell only: apps keep the scheme as generated.
+    readonly property bool swapAccents: Config.options?.appearance?.palette?.swapAccents ?? false
+    onSwapAccentsChanged: {
+        const variant = (Config.options?.appearance?.palette?.type ?? "auto") !== "auto"
+        if (!root.isAutoTheme && !variant) {
+            ThemePresets.applyPreset(Config.options?.appearance?.theme ?? "", false, true)
+            return
+        }
+        const content = themeFileView.text()
+        if (!content) return
+        root._forceApply = true
+        root.applyColors(content)
+    }
+    function swapAccentRoles(next: var): void {
+        for (const key in next) {
+            if (!/^m3(on)?[Pp]rimary/.test(key)) continue
+            const twin = key.replace("primary", "tertiary").replace("Primary", "Tertiary")
+            if (next[twin] === undefined) continue
+            const held = next[key]
+            next[key] = next[twin]
+            next[twin] = held
+        }
+        if (next.m3surfaceTint !== undefined && next.m3primary !== undefined)
+            next.m3surfaceTint = next.m3primary
+        const hue = Qt.color(next.m3primary ?? "transparent").hslHue
+        if (next.m3inversePrimary !== undefined && hue >= 0)
+            next.m3inversePrimary = ColorUtils.atHue(next.m3inversePrimary, hue)
+    }
+    // A preset's colours as the shell shows them: a plain copy with the roles traded.
+    function swappedAccents(colors: var): var {
+        const next = {}
+        for (const key in colors) {
+            const value = colors[key]
+            if (typeof value !== "function") next[key] = value
+        }
+        root.swapAccentRoles(next)
+        return next
+    }
+
+    function harmonize(next: var): void {
+        const primary = Qt.color(next.m3primary ?? Appearance.m3colors.m3primary)
+        if (root.harmony !== "accent" || primary.hslHue < 0 || primary.hslSaturation < 0.08)
+            return
+        const hue = primary.hslHue
+        for (const key in next) {
+            const low = key.toLowerCase()
+            if (!low.startsWith("m3") || low.startsWith("m3term")) continue
+            const shift = low.includes("tertiary") ? 14 / 360 : low.includes("secondary") ? -20 / 360 : null
+            if (shift !== null) next[key] = ColorUtils.atHue(next[key], hue + shift)
+        }
     }
 
     function resetFilePathNextTime() {
@@ -228,9 +359,7 @@ Singleton {
     Process {
         id: colorInvertProc
         running: false
-        command: [
-            "/usr/bin/bash",
-            Directories.wallpaperSwitchScriptPath,
+        command: [...Directories.wallpaperSwitchCommand,
             "--noswitch",
             "--skip-accent-write"
         ]
@@ -274,8 +403,8 @@ Singleton {
     // palette is unchanged, so a full switchwall.sh re-extraction would be
     // wasted work — only the surface ramp the overlay writes has to catch up.
     Connections {
-        target: Config.options?.appearance ?? null
-        function onGlobalStyleChanged() {
+        target: Appearance
+        function onStyleIdChanged() {
             root._log("[MaterialThemeLoader] globalStyle changed, re-applying external theming")
             root.requestExternalApply()
         }
@@ -294,16 +423,23 @@ Singleton {
         return ColorUtils.mix(c, backdrop, c.a)
     }
 
+    // Family switches and accent changes also affect apps when the Material
+    // palette stays unchanged. Use the same debounce as the generator.
+    readonly property var _familyAppPalette: root.isAutoTheme ? FamilyStyle.appPalette : null
+    on_FamilyAppPaletteChanged: {
+        if (Config.ready && root.defaultApplyExternal) root.requestExternalApply()
+    }
+
     // The effective surface ramp of the active global style, in the shape
     // build_app_palette() emits. Same derivations as the generator — only the
     // input ramp differs, because Regalia, ZZZ, and Cookie replace the Material
     // containers with their own plates and every other style resolves back to
     // the Material roles.
     function _styleAppPaletteOverlay(): var {
-        // iRiS hands its own surface to the generator (IrisAppsSync): the Material style's layers
-        // are another family's, and overwrote the apps' ramp with them (#242122 over iRiS's #221f20).
-        if ((Config.options?.panelFamily ?? "ii") === "iris") return null
-        const c = Appearance.colors
+        // A family that hands its own surface to the generator (flag `appsPalette`, iRiS's IrisAppsSync): the Material
+        // style's layers are another family's, and overwrote the apps' ramp with them (#242122 over iRiS's #221f20).
+        if (Plugins.flag(Plugins.active, "appsPalette")) return null
+        const c = root._familyAppPalette ?? Appearance.colors
         if (!c) return null
 
         const l0 = _solid(c.colLayer0Base, Appearance.m3colors.m3background)
@@ -413,6 +549,18 @@ Singleton {
 
     // The login screen (SDDM) copies the lock and follows the family. A palette change reaches it with the other apps;
     // its look, the lock it mirrors and the family re-sync it here. The sync writes only what differs.
+    property var loginEditor: null
+    function editLogin(): void {
+        if (!loginEditor) {
+            const component = Qt.createComponent(Qt.resolvedUrl("../modules/shared/lock/LoginEditor.qml"))
+            if (component.status !== Component.Ready) {
+                console.warn("[Login editor]", component.errorString())
+                return
+            }
+            loginEditor = component.createObject(root)
+            if (!loginEditor) return
+        }
+    }
     readonly property bool loginScreenInstalled: loginThemeView.loaded
     FileView {
         id: loginThemeView
@@ -422,11 +570,8 @@ Singleton {
     readonly property string _loginScreenKey: {
         const o = Config.options
         if (!o) return ""
-        const lock = o.iris?.lock
-        const look = o.iris?.appearance
-        return JSON.stringify([o.lock?.loginScreen, o.lock?.loginStyle, o.panelFamily, o.lock?.materialShapeChars, lock?.scene, lock?.type,
-            lock?.blocks?.session, look?.fontFamily, look?.numbersFontFamily, look?.titleFontFamily,
-            look?.followTheme, look?.theme?.surface])
+        return JSON.stringify([o.lock?.loginScreen, o.lock?.loginStyle, o.lock?.loginDesigns, o.panelFamily, o.lock?.materialShapeChars]
+            .concat(Plugins.loginReads.map(key => Config.getNestedValue(key, null))))
     }
     // What the config held once loaded, like _appliedAppTargetsKey below.
     property string _syncedLoginScreenKey: ""
@@ -439,29 +584,41 @@ Singleton {
         interval: 1500
         onTriggered: {
             root._syncedLoginScreenKey = root._loginScreenKey
-            Quickshell.execDetached(["/usr/bin/bash", Directories.scriptsPath + "/colors/apply-targets.sh", "sddm"])
+            Quickshell.execDetached([Directories.accelPath, "app-target-native", Directories.colorsPath, "sddm"])
         }
     }
+    /// The login screen you see after starting the computer. It wears your wallpaper and colours.
     IpcHandler {
         target: "loginScreen"
+        /// Edit the login layout and presets of each family.
+        function edit(): void { root.editLogin() }
+        /// `auto` (the look of the family you use), `classic`, or a family's own look (`iris`, `waffle`)
         function set(look: string): string {
-            if (["auto", "classic", "iris"].indexOf(look) < 0) return "unknown look: " + look + " (auto, classic or iris)"
+            const looks = ["auto", "classic"].concat(Plugins.loginScreens)
+            if (looks.indexOf(look) < 0) return "unknown look: " + look + " (" + looks.join(", ") + ")"
             Config.setNestedValue("lock.loginScreen", look)
             return look
         }
-        // The iRiS login's composition: cover (the picture as a cover), frame (hung in a mat), lens (the time as a lens).
+        /// How a look with layouts is composed; iRiS: `cover` (your picture sharp, the clock in a corner), `frame` (the
+        /// picture hung in a mat) or `lens` (the time cut out of the picture)
         function style(name: string): string {
-            if (["cover", "frame", "lens"].indexOf(name) < 0) return "unknown style: " + name + " (cover, frame or lens)"
+            const styles = Plugins.loginScreens.reduce((all, look) => all.concat(Plugins.loginStyles(look)), [])
+            if (styles.indexOf(name) < 0) return "unknown style: " + name + " (" + styles.join(", ") + ")"
             Config.setNestedValue("lock.loginStyle", name)
             return name
         }
+        /// Print the choice and the look it gives (e.g. `auto (iris, lens)`), or `not installed`
         function status(): string {
             if (!root.loginScreenInstalled) return "not installed"
             const look = String(Config.options?.lock?.loginScreen ?? "auto")
-            const iris = look === "iris" || (look === "auto" && (Config.options?.panelFamily ?? "ii") === "iris")
-            const shown = iris ? "iris, " + String(Config.options?.lock?.loginStyle ?? "lens") : "classic"
+            const worn = look === "auto" ? (Plugins.loginScreen(Plugins.active) || "classic") : look
+            const styles = Plugins.loginStyles(worn)
+            const style = String(Config.options?.lock?.loginStyle ?? "")
+            const shown = !Plugins.loginScreens.includes(worn) ? "classic"
+                : styles.length > 0 ? worn + ", " + (styles.includes(style) ? style : styles[styles.length - 1]) : worn
             return look === "auto" ? "auto (" + shown + ")" : shown
         }
+        /// Copy the current colours, wallpaper and style to the login screen now
         function sync(): void { loginScreenSync.restart() }
     }
 
@@ -482,17 +639,26 @@ Singleton {
     // once with the surface of the old one, and again once iRiS has read the new wallpaper: applying both restyled
     // every app twice, first with the wrong body. Apps wait for the generation that carries the wanted surface, or
     // 10 s if none comes.
-    readonly property string _generatedSurfaceSeed: {
-        try { return String(JSON.parse(themeMetaView.text() || "{}").surface_seed ?? "").toLowerCase() } catch (e) { return "" }
+    readonly property var _generatedThemeMeta: {
+        try { return JSON.parse(themeMetaView.text() || "{}") } catch (e) { return ({}) }
     }
-    readonly property bool surfacePending: ThemeService.appsSurfaceSeed.length > 0
-        && root._generatedSurfaceSeed !== ThemeService.appsSurfaceSeed.toLowerCase()
+    readonly property string _generatedSurfaceSeed: String(root._generatedThemeMeta.surface_seed ?? "").toLowerCase()
+    readonly property bool surfacePending: root.isAutoTheme && (ThemeService.appsRoleGeneration.length > 0
+        ? root._generatedThemeMeta.washi_generation !== ThemeService.appsRoleGeneration
+        : ThemeService.appsSurfaceSeed.length > 0 && root._generatedSurfaceSeed !== ThemeService.appsSurfaceSeed.toLowerCase())
     property bool _surfaceHeld: false
     onSurfacePendingChanged: if (!root.surfacePending && root._surfaceHeld) root.requestExternalApply()
     Timer {
         id: surfaceHoldLimit
         interval: 10000
-        onTriggered: if (root._surfaceHeld) root._applyExternalTheming(true)
+        onTriggered: {
+            if (!root._surfaceHeld) return
+            if (ThemeService.appsRoleGeneration.length > 0 && root._generatedThemeMeta.washi_generation !== undefined) {
+                console.warn("[MaterialThemeLoader] Waiting for the current iRiS app roles")
+                return
+            }
+            root._applyExternalTheming(true)
+        }
     }
     FileView {
         id: themeMetaView
@@ -502,8 +668,23 @@ Singleton {
         onFileChanged: reload()
     }
 
+    // iRiS can finish its terminal palette after colors.json, or without a
+    // Material palette change. Coalesce both events through the same timer.
+    FileView {
+        path: root.defaultApplyExternal && Config.options?.appearance?.wallpaperTheming?.enableTerminal
+            ? `${Directories.stateUserPath}/generated/terminal.json` : ""
+        watchChanges: true
+        preload: false
+        printErrors: false
+        onFileChanged: root.requestExternalApply()
+    }
+
     function _applyExternalTheming(surfaceWaitOver = false): void {
         if (!root.defaultApplyExternal) return;
+        if (ThemePresets.publicationPending) {
+            delayedExternalApply.restart()
+            return
+        }
         if (GameMode.active) {
             root._externalApplyHeld = true
             return
@@ -515,26 +696,11 @@ Singleton {
         }
         root._surfaceHeld = false
         surfaceHoldLimit.stop()
-        const applyColorPath = Directories.scriptsPath + "/colors/applycolor.sh"
+        const command = [Directories.accelPath, "applycolor-native", Directories.colorsPath]
         const overlay = root._styleAppPaletteOverlay()
-        if (!overlay) {
-            Quickshell.execDetached(["/usr/bin/bash", applyColorPath])
-            return
-        }
-        // Merge and run share one shell invocation: the modules must never read
-        // app-palette.json between the generator's write and the style overlay.
-        // No `set -e` — a failed merge still has to fall through to the run.
-        const script = `p=${_shq(Directories.generatedAppPalettePath)}
-if command -v jq >/dev/null 2>&1 && [ -s "$p" ]; then
-  printf '%s' ${_shq(JSON.stringify(overlay))} > "$p.style"
-  if jq -s '.[0] * .[1]' "$p" "$p.style" > "$p.merged" 2>/dev/null; then
-    mv -f "$p.merged" "$p"
-  fi
-  rm -f "$p.style" "$p.merged"
-fi
-exec /usr/bin/bash ${_shq(applyColorPath)}
-`
-        Quickshell.execDetached(["/usr/bin/bash", "-c", script])
+        if (overlay)
+            command.push("--overlay", JSON.stringify(overlay))
+        Quickshell.execDetached(command)
     }
 
     // Debounce file-change notifications: theme pipeline writes the JSON

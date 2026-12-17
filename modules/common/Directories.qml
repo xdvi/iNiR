@@ -22,6 +22,7 @@ Singleton {
     readonly property string pictures: StandardPaths.standardLocations(StandardPaths.PicturesLocation)[0]
     readonly property string music: StandardPaths.standardLocations(StandardPaths.MusicLocation)[0]
     readonly property string videos: StandardPaths.standardLocations(StandardPaths.MoviesLocation)[0]
+    readonly property string genericData: StandardPaths.standardLocations(StandardPaths.GenericDataLocation)[0]
     readonly property string homePath: FileUtils.trimFileProtocol(home)
     readonly property string configPath: FileUtils.trimFileProtocol(config)
     readonly property string statePath: FileUtils.trimFileProtocol(state)
@@ -36,11 +37,21 @@ Singleton {
     // Other dirs used by the shell, without "file://"
     property string assetsPath: Quickshell.shellPath("assets")
     property string scriptPath: Quickshell.shellPath("scripts")
+    // The inir binary (inir-cli), required (docs/adr/0007). The launcher that starts the shell names it (INIR_CLI); a
+    // shell started any other way reaches it through this tree's launcher, which hands over to it.
+    readonly property string inir: Quickshell.env("INIR_CLI") || Quickshell.shellPath("scripts/inir")
     property string scriptsPath: FileUtils.trimFileProtocol(scriptPath)
     property string stateUserPath: `${Directories.statePath}/user`
     property string wallpapersPath: Config.options?.wallpapers?.directory || `${Directories.picturesPath}/Wallpapers`
     property string screenshotsPath: Config.options?.regionSelector?.savePath || `${Directories.picturesPath}/Screenshots`
+    // Your own sound packs, one folder each (Audio.qml)
+    readonly property string soundPacksPath: `${FileUtils.trimFileProtocol(genericData)}/inir/sounds`
     property string persistentStatesPath: `${Directories.statePath}/states.json`
+    // A plugin that is not a family keeps its own options here, never in config.json: removing it leaves the person's
+    // settings as they were, and installing it again finds its options where it left them.
+    function pluginFile(id: string): string {
+        return `${Directories.configPath}/inir/plugins/${id}.json`
+    }
     property string eventsPath: `${Directories.stateUserPath}/events.json`
     property string screenTimePath: `${Directories.stateUserPath}/screentime`
     property string generatedMaterialScssPath: `${Directories.stateUserPath}/generated/material_colors.scss`
@@ -90,8 +101,8 @@ Singleton {
     property string coverArt: `${Directories.cachePath}/media/coverart`
     property string tempImages: "/tmp/quickshell/media/images"
     property string booruPreviews: `${Directories.cachePath}/media/boorus`
-    property string booruDownloads: Config.options?.sidebar?.booru?.downloadPath?.sfw || Directories.wallpapersPath
-    property string booruDownloadsNsfw: Config.options?.sidebar?.booru?.downloadPath?.nsfw || `${Directories.wallpapersPath}/🌶️`
+    property string booruDownloads: Config.options?.booru?.downloadPath?.sfw || Directories.wallpapersPath
+    property string booruDownloadsNsfw: Config.options?.booru?.downloadPath?.nsfw || `${Directories.wallpapersPath}/🌶️`
     property string latexOutput: `${Directories.cachePath}/media/latex`
     property string shellConfig: `${Directories.configPath}/illogical-impulse`
     property string shellConfigName: "config.json"
@@ -109,19 +120,25 @@ Singleton {
     property string generatedMaterialThemePath: `${Directories.stateUserPath}/generated/colors.json`
     property string generatedPalettePath: `${Directories.stateUserPath}/generated/palette.json`
     property string generatedAppPalettePath: `${Directories.stateUserPath}/generated/app-palette.json`
+    property string generatedAppLookPath: `${Directories.stateUserPath}/generated/app-look.json`
     property string generatedTerminalPalettePath: `${Directories.stateUserPath}/generated/terminal.json`
     property string generatedThemeMetaPath: `${Directories.stateUserPath}/generated/theme-meta.json`
     property string generatedChromiumThemePath: `${Directories.stateUserPath}/generated/chromium.theme`
     property string generatedWallpaperCategoryPath: `${Directories.stateUserPath}/generated/wallpaper/category.txt`
     property string cliphistDecode: FileUtils.trimFileProtocol(`/tmp/quickshell/media/cliphist`)
     property string screenshotTemp: "/tmp/quickshell/media/screenshot"
-    property string wallpaperSwitchScriptPath: `${Directories.scriptsPath}/colors/switchwall.sh`
+    readonly property string shellRootPath: FileUtils.trimFileProtocol(Quickshell.shellPath(""))
+    readonly property string colorsPath: `${shellRootPath}/defaults/colors`
+    readonly property string accelPath: Quickshell.env("INIR_ACCEL") || `${FileUtils.trimFileProtocol(genericData)}/inir/accel/current/inir-accel`
+    readonly property var wallpaperSwitchCommand: [accelPath, "switchwall-native", shellRootPath]
+    // Compatibility for already-installed Hub components; built-in callers use the native command.
+    readonly property string wallpaperSwitchScriptPath: `${scriptsPath}/lib/switchwall`
     property string defaultAiPrompts: Quickshell.shellPath("defaults/ai/prompts")
     property string userAiPrompts: FileUtils.trimFileProtocol(`${Directories.shellConfig}/ai/prompts`)
     property string userActions: FileUtils.trimFileProtocol(`${Directories.shellConfig}/actions`)
     property string aiChats: `${Directories.stateUserPath}/ai/chats`
-    property string aiTranslationScriptPath: `${Directories.scriptsPath}/ai/gemini-translate.sh`
-    property string recordScriptPath: `${Directories.scriptsPath}/videos/record.sh`
+    readonly property var recordCommand: [Directories.inir, "__record-gsr"]
+    readonly property var recorderPidsCommand: [Directories.inir, "__recorder-gsr-pids"]
 
     function shortHomePath(path: string): string {
         const cleaned = FileUtils.trimFileProtocol(path)
@@ -158,12 +175,10 @@ Singleton {
         Quickshell.execDetached(["mkdir", "-p", `${stateUserPath}`])
         Quickshell.execDetached(["mkdir", "-p", `${favicons}`])
         Quickshell.execDetached(["mkdir", "-p", `${coverArt}`])
-        Quickshell.execDetached(["rm", "-rf", `${booruPreviews}`])
-        Quickshell.execDetached(["mkdir", "-p", `${booruPreviews}`])
-        Quickshell.execDetached(["rm", "-rf", `${latexOutput}`])
-        Quickshell.execDetached(["mkdir", "-p", `${latexOutput}`])
-        Quickshell.execDetached(["rm", "-rf", `${cliphistDecode}`])
-        Quickshell.execDetached(["mkdir", "-p", `${cliphistDecode}`])
+        // Emptied and made again in one process: as two detached ones the mkdir could run before the rm, which left the
+        // folder gone and every clipboard image after it blank.
+        for (const dir of [booruPreviews, latexOutput, cliphistDecode])
+            Quickshell.execDetached(["bash", "-c", 'rm -rf -- "$1" && mkdir -p -- "$1"', "fresh", dir])
         Quickshell.execDetached(["mkdir", "-p", `${aiChats}`])
         Quickshell.execDetached(["mkdir", "-p", `${screenTimePath}`])
         Quickshell.execDetached(["mkdir", "-p", `${userActions}`])
