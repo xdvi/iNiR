@@ -53,7 +53,8 @@ Singleton {
     // rendered a stale full-strength icon after disconnecting and left the
     // "not_connected"/"wifi_find" branches permanently unreachable.
     property int wifiSignal: root.active?.strength || root.networkStrength
-    property string wifiMaterialSymbol: root.active
+    readonly property bool wifiConnected: root.wifiStatus === "connected" || root.wifiStatus === "limited"
+    property string wifiMaterialSymbol: root.wifiConnected
         ? (
             root.wifiSignal > 83 ? "signal_wifi_4_bar" :
             root.wifiSignal > 67 ? "network_wifi" :
@@ -62,7 +63,7 @@ Singleton {
             root.wifiSignal > 17 ? "network_wifi_1_bar" :
             "signal_wifi_0_bar"
         )
-        : (!root.wifiEnabled && !root.wifiScanning)
+        : !root.wifiEnabled
             ? "signal_wifi_off"
             : (root.wifiStatus === "connecting")
                 ? "signal_wifi_statusbar_not_connected"
