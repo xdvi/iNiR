@@ -75,6 +75,13 @@ ContentPage {
         GlobalStates.overlayOpen = true
     }
 
+    function gamePerformanceBackgroundOpacity(): real {
+        const localValue = Number(Config.options?.overlay?.gamePerformance?.backgroundOpacity ?? -1)
+        const globalValue = Number(Config.options?.overlay?.backgroundOpacity ?? 0.9)
+        const value = isFinite(localValue) && localValue >= 0 ? localValue : globalValue
+        return Math.max(0, Math.min(1, isFinite(value) ? value : 0.9))
+    }
+
     SettingsTaskLoader {
         requested: root.activeSection === "tools"
         sourceComponent: Component {
@@ -173,6 +180,32 @@ ContentPage {
                     onValueChanged: Config.setNestedValue("overlay.backgroundOpacity", value / 100)
                     StyledToolTip {
                         text: Translation.tr("Opacity of the overlay panel background")
+                    }
+                }
+
+                ConfigSpinBox {
+                    icon: "monitor_heart"
+                    text: Translation.tr("Game Performance background opacity (%)")
+                    value: Math.round(root.gamePerformanceBackgroundOpacity() * 100)
+                    from: 0
+                    to: 100
+                    stepSize: 5
+                    enabled: !(Config.options?.overlay?.gamePerformance?.transparentBackground ?? false)
+                    onValueChanged: Config.setNestedValue(
+                        "overlay.gamePerformance.backgroundOpacity", value / 100)
+                    StyledToolTip {
+                        text: Translation.tr("Opacity of the Game Performance panel; set 0 for a transparent readout")
+                    }
+                }
+
+                SettingsSwitch {
+                    buttonIcon: "opacity"
+                    text: Translation.tr("Transparent Game Performance background")
+                    checked: Config.options?.overlay?.gamePerformance?.transparentBackground ?? false
+                    onCheckedChanged: Config.setNestedValue(
+                        "overlay.gamePerformance.transparentBackground", checked)
+                    StyledToolTip {
+                        text: Translation.tr("Set panel opacity to 0%; metrics remain visible")
                     }
                 }
             }
@@ -1017,18 +1050,24 @@ ContentPage {
                         colRipple: Appearance.colors.colPrimaryContainer
                         onClicked: quickLaunchEditor.addShortcut()
 
-                        contentItem: RowLayout {
-                            anchors.centerIn: parent
-                            spacing: 6
-                            MaterialSymbol {
-                                text: "add"
-                                iconSize: 18
-                                color: Appearance.colors.colPrimary
-                            }
-                            StyledText {
-                                text: Translation.tr("Add shortcut")
-                                font.pixelSize: Appearance.font.pixelSize.small
-                                color: Appearance.colors.colPrimary
+                        contentItem: Item {
+                            implicitWidth: centredRow1.implicitWidth
+                            implicitHeight: centredRow1.implicitHeight
+                            RowLayout {
+                                id: centredRow1
+                                width: Math.min(implicitWidth, parent.width)
+                                anchors.centerIn: parent
+                                spacing: 6
+                                MaterialSymbol {
+                                    text: "add"
+                                    iconSize: 18
+                                    color: Appearance.colors.colPrimary
+                                }
+                                StyledText {
+                                    text: Translation.tr("Add shortcut")
+                                    font.pixelSize: Appearance.font.pixelSize.small
+                                    color: Appearance.colors.colPrimary
+                                }
                             }
                         }
                     }
@@ -1826,26 +1865,32 @@ ContentPage {
                             colRipple: Appearance.zzzEverywhere ? Appearance.colors.colPrimaryActive : Appearance.colors.colPrimary
                             onClicked: worldClockSection.adoptSuggestions()
 
-                            contentItem: RowLayout {
-                                anchors.centerIn: parent
-                                spacing: 6
-                                MaterialSymbol {
-                                    text: "playlist_add"
-                                    iconSize: 16
-                                    color: Appearance.zzzEverywhere ? Appearance.zzz.onSticker : Appearance.colors.colOnPrimaryContainer
-                                    Behavior on color {
-                                        enabled: Appearance.animationsEnabled
-                                        ColorAnimation { duration: Appearance.animation.elementMoveFast.duration }
+                            contentItem: Item {
+                                implicitWidth: centredRow2.implicitWidth
+                                implicitHeight: centredRow2.implicitHeight
+                                RowLayout {
+                                    id: centredRow2
+                                    width: Math.min(implicitWidth, parent.width)
+                                    anchors.centerIn: parent
+                                    spacing: 6
+                                    MaterialSymbol {
+                                        text: "playlist_add"
+                                        iconSize: 16
+                                        color: Appearance.zzzEverywhere ? Appearance.zzz.onSticker : Appearance.colors.colOnPrimaryContainer
+                                        Behavior on color {
+                                            enabled: Appearance.animationsEnabled
+                                            ColorAnimation { duration: Appearance.animation.elementMoveFast.duration }
+                                        }
                                     }
-                                }
-                                StyledText {
-                                    text: Translation.tr("Add suggested timezones")
-                                    font.pixelSize: Appearance.font.pixelSize.small
-                                    font.weight: Font.Medium
-                                    color: Appearance.zzzEverywhere ? Appearance.zzz.onSticker : Appearance.colors.colOnPrimaryContainer
-                                    Behavior on color {
-                                        enabled: Appearance.animationsEnabled
-                                        ColorAnimation { duration: Appearance.animation.elementMoveFast.duration }
+                                    StyledText {
+                                        text: Translation.tr("Add suggested timezones")
+                                        font.pixelSize: Appearance.font.pixelSize.small
+                                        font.weight: Font.Medium
+                                        color: Appearance.zzzEverywhere ? Appearance.zzz.onSticker : Appearance.colors.colOnPrimaryContainer
+                                        Behavior on color {
+                                            enabled: Appearance.animationsEnabled
+                                            ColorAnimation { duration: Appearance.animation.elementMoveFast.duration }
+                                        }
                                     }
                                 }
                             }

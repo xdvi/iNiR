@@ -6,6 +6,7 @@ import Qt.labs.folderlistmodel
 import Quickshell
 import Quickshell.Io
 import qs.modules.common
+import qs.services
 import qs.modules.common.functions
 import qs.modules.iris.style
 import qs.modules.background.widgets
@@ -181,6 +182,15 @@ Singleton {
         onExited: root.reload()
     }
 
+    // A theme installed or removed from the community hub is one more user theme.
+    Connections {
+        target: Hub
+        function onChanged(kind: string, id: string): void {
+            if (kind === "iris-theme")
+                root.reload()
+        }
+    }
+
     property var user: []
     function reload(): void {
         loader.running = false
@@ -332,6 +342,67 @@ Singleton {
                 "iris.appearance.glass.edgeColour": "accent", "iris.appearance.glass.edgeLight": 70, "iris.appearance.glass.edgeLine": 22, "iris.surround.thickness": 12, "iris.surround.radius": 16,
                 "iris.widgets.material": "tinted", "iris.widgets.radius": 14, "iris.widgets.weight": "bold", "theme.rim": false,
                 "iris.dock.notch": false, "iris.dock.material": "glass", "iris.dock.magnification": false }) },
+        { id: "afterglow", name: "Afterglow", author: "iNiR", tags: ["retro", "amber", "chrome", "bloom", "crt"],
+            values: root.values({ "iris.appearance.texture": "afterglow", "iris.appearance.afterglow.grade": "dusk", "iris.appearance.afterglow.atmosphere": 75,
+                "iris.appearance.afterglow.chrome": 70, "iris.appearance.afterglow.bloom": 60, "iris.appearance.afterglow.signal": 40, "iris.appearance.afterglow.wallpaper": true,
+                "iris.lock.material": "tint", "iris.lock.type.clockWeight": 700, "iris.lock.type.clockTracking": -1, "iris.lock.type.accent": "accent",
+                "iris.controlCenter.accent": "accent", "iris.controlCenter.sliders": "accent", "theme.surface": "black", "glass.mode": "off",
+                "iris.appearance.preset": "crisp", "theme.shape": 85, "theme.pieceShape": "squircle", "theme.lines": 60, "theme.glow": 40, "theme.shadow": 120,
+                "iris.appearance.accent": "custom", "theme.accentHue": 32, "iris.appearance.highlight": "custom", "theme.highlightHue": 170, "theme.badge": "highlight",
+                "iris.appearance.aura": "vivid", "theme.lightReach": 190, "iris.appearance.titleFontFamily": "Oxanium", "iris.appearance.numbersFontFamily": "Oxanium",
+                "iris.appearance.figureWeight": "bold", "iris.appearance.morph": "snap", "theme.openTime": 90, "iris.bar.clockAccent": "accent", "iris.bar.clockScale": 110,
+                "iris.surround.thickness": 10, "iris.surround.radius": 18, "iris.widgets.material": "tinted", "iris.widgets.radius": 14, "iris.widgets.weight": "bold",
+                "iris.dock.material": "inherit", "iris.dock.magnification": false, "iris.controlCenter.controls": "tiles" }) },
+        { id: "y2k", name: "Y2K", author: "iNiR", tags: ["retro", "ice", "lime", "chrome", "glass"],
+            values: root.values({ "iris.appearance.texture": "afterglow", "iris.appearance.afterglow.grade": "cyber", "iris.appearance.afterglow.atmosphere": 65,
+                "iris.appearance.afterglow.chrome": 90, "iris.appearance.afterglow.bloom": 55, "iris.appearance.afterglow.signal": 25, "iris.appearance.afterglow.wallpaper": true,
+                "iris.lock.material": "glass", "iris.lock.type.clockWeight": 600, "iris.lock.type.clockTracking": -1, "iris.lock.type.accent": "highlight",
+                "iris.controlCenter.accent": "accent", "iris.controlCenter.sliders": "accent", "theme.surface": "midnight", "glass.mode": "wallpaper", "glass.tint": 64,
+                "iris.appearance.preset": "round", "theme.shape": 120, "theme.pieceShape": "circle", "theme.lines": 40, "theme.glow": 50,
+                "iris.appearance.accent": "custom", "theme.accentHue": 198, "iris.appearance.highlight": "custom", "theme.highlightHue": 86, "theme.badge": "highlight",
+                "iris.appearance.aura": "subtle", "theme.lightReach": 160, "iris.appearance.titleFontFamily": "Oxanium", "iris.appearance.numbersFontFamily": "Oxanium",
+                "iris.appearance.figureWeight": "regular", "iris.appearance.morph": "liquid", "theme.bounce": 90, "iris.bar.clockAccent": "highlight",
+                "iris.surround.thickness": 10, "iris.surround.radius": 30, "iris.widgets.material": "glass", "iris.widgets.radius": 26, "iris.widgets.weight": "regular",
+                "iris.dock.material": "inherit", "iris.dock.magnification": false, "iris.controlCenter.controls": "round" }) },
+        { id: "faded-light", name: "Faded Light", author: "iNiR", tags: ["analog", "film", "prism", "grain", "mono"],
+            values: root.values({ "iris.appearance.texture": "leak", "iris.appearance.leak.grade": "prism", "iris.appearance.leak.shape": "lens", "iris.appearance.leak.light": 65,
+                "iris.appearance.leak.spill": 60, "iris.appearance.leak.prism": 60, "iris.appearance.leak.grain": 50, "iris.appearance.leak.streaks": 0, "iris.appearance.leak.backdrop": "light", "iris.appearance.leak.wallpaper": 55,
+                "iris.lock.material": "tint", "iris.lock.type.clockWeight": 400, "iris.lock.type.clockTracking": 0, "iris.lock.type.accent": "highlight",
+                "iris.controlCenter.accent": "accent", "iris.controlCenter.sliders": "accent", "theme.surface": "black", "glass.mode": "off",
+                "iris.appearance.preset": "iris", "theme.lines": 50, "theme.glow": 45, "theme.shadow": 100,
+                "iris.appearance.accent": "custom", "theme.accentHue": 252, "iris.appearance.highlight": "custom", "theme.highlightHue": 188, "theme.badge": "highlight",
+                "iris.appearance.aura": "subtle", "iris.appearance.fontFamily": "JetBrainsMono Nerd Font", "iris.appearance.titleFontFamily": "JetBrainsMono Nerd Font", "iris.appearance.numbersFontFamily": "JetBrainsMono Nerd Font",
+                "iris.appearance.figureWeight": "regular", "iris.appearance.morph": "liquid", "iris.bar.clockAccent": "highlight",
+                "iris.widgets.material": "tinted", "iris.widgets.weight": "regular", "iris.dock.material": "inherit", "iris.controlCenter.controls": "tiles" }) },
+        { id: "film-burn", name: "Film Burn", author: "iNiR", tags: ["analog", "film", "ember", "streaks", "warm"],
+            values: root.values({ "iris.appearance.texture": "leak", "iris.appearance.leak.grade": "ember", "iris.appearance.leak.shape": "burn", "iris.appearance.leak.light": 70,
+                "iris.appearance.leak.spill": 60, "iris.appearance.leak.prism": 35, "iris.appearance.leak.grain": 55, "iris.appearance.leak.streaks": 65, "iris.appearance.leak.backdrop": "picture", "iris.appearance.leak.wallpaper": 70,
+                "iris.lock.material": "tint", "iris.lock.type.clockWeight": 700, "iris.lock.type.clockTracking": -1, "iris.lock.type.accent": "accent",
+                "iris.controlCenter.accent": "accent", "iris.controlCenter.sliders": "accent", "theme.surface": "black", "glass.mode": "off",
+                "iris.appearance.preset": "crisp", "theme.lines": 50, "theme.glow": 45, "theme.shadow": 110,
+                "iris.appearance.accent": "custom", "theme.accentHue": 26, "iris.appearance.highlight": "custom", "theme.highlightHue": 44, "theme.badge": "accent",
+                "iris.appearance.aura": "vivid", "iris.appearance.titleFontFamily": "Space Grotesk", "iris.appearance.numbersFontFamily": "Space Grotesk",
+                "iris.appearance.figureWeight": "bold", "iris.appearance.morph": "snap", "iris.bar.clockAccent": "accent",
+                "iris.widgets.material": "tinted", "iris.widgets.weight": "bold", "iris.dock.material": "inherit", "iris.controlCenter.controls": "tiles" }) },
+        { id: "grain-orb", name: "Grain Orb", author: "iNiR", tags: ["analog", "grain", "gradient", "pink", "soft"],
+            values: root.values({ "iris.appearance.texture": "leak", "iris.appearance.leak.grade": "orchid", "iris.appearance.leak.shape": "orbs", "iris.appearance.leak.light": 65,
+                "iris.appearance.leak.spill": 55, "iris.appearance.leak.prism": 30, "iris.appearance.leak.grain": 70, "iris.appearance.leak.streaks": 0, "iris.appearance.leak.backdrop": "light", "iris.appearance.leak.wallpaper": 60,
+                "iris.lock.material": "tint", "iris.lock.type.clockWeight": 300, "iris.lock.type.clockTracking": -2, "iris.lock.type.accent": "accent",
+                "iris.controlCenter.accent": "accent", "iris.controlCenter.sliders": "accent", "theme.surface": "black", "glass.mode": "off",
+                "iris.appearance.preset": "soft", "theme.lines": 40, "theme.glow": 50, "theme.shadow": 100,
+                "iris.appearance.accent": "custom", "theme.accentHue": 326, "iris.appearance.highlight": "custom", "theme.highlightHue": 250, "theme.badge": "accent",
+                "iris.appearance.aura": "vivid", "iris.appearance.figureWeight": "light", "iris.appearance.morph": "liquid", "iris.bar.clockAccent": "accent",
+                "iris.widgets.material": "tinted", "iris.widgets.weight": "regular", "iris.dock.material": "inherit", "iris.controlCenter.controls": "round" }) },
+        { id: "polaroid", name: "Polaroid", author: "iNiR", tags: ["analog", "film", "flash", "beam", "mono"],
+            values: root.values({ "iris.appearance.texture": "leak", "iris.appearance.leak.grade": "polaroid", "iris.appearance.leak.shape": "beam", "iris.appearance.leak.light": 65,
+                "iris.appearance.leak.spill": 55, "iris.appearance.leak.prism": 55, "iris.appearance.leak.grain": 60, "iris.appearance.leak.streaks": 25, "iris.appearance.leak.backdrop": "picture", "iris.appearance.leak.wallpaper": 65,
+                "iris.lock.material": "tint", "iris.lock.type.clockWeight": 500, "iris.lock.type.clockTracking": 0, "iris.lock.type.accent": "highlight",
+                "iris.controlCenter.accent": "accent", "iris.controlCenter.sliders": "accent", "theme.surface": "black", "glass.mode": "off",
+                "iris.appearance.preset": "iris", "theme.lines": 50, "theme.glow": 45, "theme.shadow": 100,
+                "iris.appearance.accent": "custom", "theme.accentHue": 18, "iris.appearance.highlight": "custom", "theme.highlightHue": 196, "theme.badge": "highlight",
+                "iris.appearance.aura": "subtle", "iris.appearance.fontFamily": "JetBrainsMono Nerd Font", "iris.appearance.titleFontFamily": "JetBrainsMono Nerd Font", "iris.appearance.numbersFontFamily": "JetBrainsMono Nerd Font",
+                "iris.appearance.figureWeight": "regular", "iris.appearance.morph": "snap", "iris.bar.clockAccent": "highlight",
+                "iris.widgets.material": "tinted", "iris.widgets.weight": "regular", "iris.dock.material": "inherit", "iris.controlCenter.controls": "tiles" }) },
         { id: "twilight", name: "Twilight", author: "iNiR", tags: ["anime", "dusk", "glass", "menu bar"],
             values: root.values({ "iris.lock.material": "glass", "iris.lock.type.clockWeight": 300, "iris.lock.type.clockTracking": -2, "iris.lock.type.accent": "highlight", "iris.controlCenter.accent": "accent", "iris.controlCenter.sliders": "accent", "theme.surface": "midnight", "glass.mode": "wallpaper", "glass.tint": 52, "glass.blur": 100, "theme.rim": false,
                 "iris.appearance.preset": "soft", "theme.shape": 115, "theme.melt": 70, "theme.lines": 25, "theme.shadow": 110, "theme.glow": 35,

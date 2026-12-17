@@ -248,13 +248,21 @@ Singleton {
             desc: Translation.tr("Apple-inspired Island shell and modules"),
             essential: true,
             component: "modules/settings/IrisConfig.qml"
+        },
+        {
+            key: "hub",
+            name: Translation.tr("Hub"),
+            icon: "storefront",
+            desc: Translation.tr("Widgets, themes and web apps from the community"),
+            essential: true,
+            component: "modules/settings/HubConfig.qml"
         }
     ]
 
     // Sidebar grouping shared by both modes. Page indices reference the
     // pages array above — order here defines the visual nav order.
     readonly property var defaultCategories: [
-        { label: Translation.tr("Essentials"), pages: [0] },
+        { label: Translation.tr("Essentials"), pages: [0, 29] },
         { label: Translation.tr("Appearance"), pages: [4, 25, 3, 14, 21] },
         { label: Translation.tr("Shell"), pages: [2, 28, 26, 27, 5, 22, 23, 16, 10, 11, 18, 19, 20] },
         { label: Translation.tr("System"), pages: [1, 24, 7, 6, 12, 15, 8, 17] },
@@ -1057,6 +1065,20 @@ Singleton {
             label: Translation.tr("Overlay opacity"),
             description: Translation.tr("Background opacity of overlay panels"),
             keywords: ["overlay", "opacity", "background", "transparent", "panel"]
+        },
+        {
+            pageIndex: 5, pageName: root.pages[5].name,
+            section: Translation.tr("Visual Effects"),
+            label: Translation.tr("Game Performance opacity"),
+            description: Translation.tr("Background opacity of the Game Performance readout"),
+            keywords: ["game", "performance", "fps", "opacity", "background", "transparent"]
+        },
+        {
+            pageIndex: 5, pageName: root.pages[5].name,
+            section: Translation.tr("Visual Effects"),
+            label: Translation.tr("Transparent Game Performance background"),
+            description: Translation.tr("Set panel opacity to 0%; metrics remain visible"),
+            keywords: ["game", "performance", "fps", "opacity", "background", "transparent", "toggle"]
         },
         {
             pageIndex: 5, pageName: root.pages[5].name,

@@ -13,8 +13,10 @@ It provides the bar, dock, sidebars, notifications, settings, wallpapers, overvi
 - [Panel families](PANEL_FAMILIES)
 - [iRiS](IRIS)
 - [Configuration](CONFIG_SYSTEM)
+- [Community Hub](HUB)
 - [Known limitations](LIMITATIONS)
 - [Managed desktop items](DESKTOP_ITEMS)
+- [Void Linux](VOID)
 
 ## Common commands
 
@@ -51,11 +53,13 @@ The shell is configurable through Settings and `config.json`. Persistent writes 
 | Area | Page |
 |---|---|
 | Installation and packages | [Install](INSTALL), [Packages](PACKAGES) |
+| Void Linux | [Void guide](VOID), [Capability matrix](VOID_CAPABILITIES) |
 | Runtime and architecture | [Runtime](RUNTIME), [Architecture](ARCHITECTURE_OVERVIEW) |
 | iRiS | [iRiS family guide](IRIS), [Panel families](PANEL_FAMILIES) |
 | Services and modules | [Services](SERVICES), [Modules](MODULES) |
 | Wallpapers and theming | [Wallpaper](WALLPAPER), [Theming](THEMING_ARCHITECTURE) |
 | Desktop references | [Managed desktop items](DESKTOP_ITEMS) |
+| Widgets, themes and web apps from others | [Community Hub](HUB) |
 | Compositor support | [Compositors](COMPOSITORS) |
 | Performance | [Optimization](OPTIMIZATION) |
 

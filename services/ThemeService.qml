@@ -45,6 +45,7 @@ Singleton {
         enableTerminal: wallpaperThemingCfg?.enableTerminal ?? true,
         enableVesktop: wallpaperThemingCfg?.enableVesktop ?? true,
         enableChrome: wallpaperThemingCfg?.enableChrome ?? true,
+        enableFirefox: wallpaperThemingCfg?.enableFirefox ?? true,
         enableZed: wallpaperThemingCfg?.enableZed ?? true,
         enableVSCode: wallpaperThemingCfg?.enableVSCode ?? true,
         enableNeovim: wallpaperThemingCfg?.enableNeovim ?? false,
@@ -109,6 +110,21 @@ Singleton {
             }
         }
         root._log("[ThemeService] setTheme completed");
+    }
+
+    // A saved or Hub colour theme: its colours become the custom theme. ThemesConfig and the Hub
+    // pages of every family apply through here, so a theme looks the same wherever it was chosen.
+    function applyCustomColors(colors: var): void {
+        const current = Config.options?.appearance?.customTheme ?? ({})
+        const updates = ({})
+        for (const key in colors) {
+            if (current.hasOwnProperty(key))
+                updates[`appearance.customTheme.${key}`] = colors[key]
+        }
+        Config.setNestedValues(updates)
+        ThemePresets.applyPreset("custom")
+        if (root.currentTheme !== "custom")
+            root.setTheme("custom")
     }
 
     // ── Global style ────────────────────────────────────────────────────

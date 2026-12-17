@@ -249,13 +249,15 @@
             "enableZed": true,
             "enableVSCode": true,
             "enableChrome": true,
-            "enableSpicetify": false,
+            "enableFirefox": true,
+            "enableSpicetify": true,
             "spicetifyTheme": "Inir",
-            "enableSteam": false,
+            "enableSteam": true,
             "enablePearDesktop": true,
             "enableLimusic": false,
             "enableClaudeCode": false,
             "enableNeovim": false,
+            "enableCava": true,
             "colorStrength": 1.0,
             "useBackdropForColors": false,
             "colorsOnlyMode": false,
@@ -352,7 +354,7 @@
         "taskManager": "missioncenter",
         "terminal": "kitty",
         "volumeMixer": "pavucontrol",
-        "update": "kitty -e arch-update"
+        "update": ""
     },
     "audio": {
         "protection": {
@@ -1496,6 +1498,8 @@
         },
         "launchOnStartup": false,
         "materialShapeChars": true,
+        "loginScreen": "auto",
+        "loginStyle": "lens",
         "enableAnimation": false,
         "notifications": {
             "enable": false,
@@ -2264,6 +2268,9 @@
             "networkNameKeywords": []
         }
     },
+    "hub": {
+        "sources": []
+    },
     "idle": {
         "screenOffTimeout": 300,
         "lockTimeout": 600,
@@ -2291,7 +2298,7 @@
     },
     "hotspot": {
         "ssid": "iNiR Hotspot",
-        "password": "inirhotspot",
+        "password": "",
         "band": "bg"
     },
     "keyboardIndicators": {
@@ -2350,6 +2357,7 @@
         "enabled": true,
         "checkIntervalMinutes": 360,
         "dismissedCommit": "",
+        "dismissedAt": 0,
         "lastNotifiedCommit": "",
         "remindDays": 3,
         "lastNotifiedAt": 0,
@@ -2412,6 +2420,34 @@
         },
         "appearance": {
         "controlPlate": "none",
+            "texture": "solid",
+            "afterglow": {
+                "grade": "dusk",
+                "atmosphere": 60,
+                "chrome": 65,
+                "bloom": 50,
+                "signal": 35,
+                "wallpaper": true
+            },
+            "leak": {
+                "grade": "prism",
+                "shape": "lens",
+                "x": 0,
+                "y": 0,
+                "light": 60,
+                "frame": 100,
+                "widgets": 100,
+                "spill": 55,
+                "prism": 50,
+                "grain": 55,
+                "grainSize": 1.6,
+                "streaks": 15,
+                "dust": 100,
+                "gate": true,
+                "wallpaper": 50,
+                "backdrop": "picture",
+                "develop": true
+            },
             "fontFamily": "",
             "titleFontFamily": "",
             "highlight": "orange",
@@ -2424,12 +2460,17 @@
             "motionDuration": 220,
             "accent": "blue",
             "scheme": "auto",
+            "language": "iris",
+            "variant": "tonalSpot",
+            "inkStyle": "washi",
+            "darkStyle": "style",
             "followTheme": true,
             "materialForApps": true,
+            "accentForApps": true,
             "tune": {
-                "dark": { "tone": 0, "colour": 100, "widgets": 100, "lume": false },
-                "ink": { "tone": 0, "colour": 100, "widgets": 120, "lume": true },
-                "light": { "tone": 0, "colour": 85, "widgets": 110, "lume": true }
+                "dark": { "tone": 0, "warmth": 20, "colour": 100, "widgets": 100, "lume": false },
+                "ink": { "tone": 0, "warmth": 50, "colour": 100, "widgets": 100, "lume": true },
+                "light": { "tone": -8, "warmth": 38, "colour": 85, "widgets": 110, "lume": true }
             },
             "expandedRadius": 28,
             "preset": "iris",
@@ -2626,6 +2667,7 @@
             "height": 42,
             "margin": 8,
             "autoHide": false,
+            "revealOnEmpty": true,
             "reserveSpace": true,
             "screenList": [],
             "leftModules": [],
@@ -2766,7 +2808,7 @@
             "sections": ["connectivity", "media", "shortcuts", "levels", "notifications"],
             "preset": "iris",
             "columns": 4,
-            "labels": false,
+            "labels": true,
             "modules": ["platter", "media", "darkMode", "nightLight", "levels", "idle", "snip", "devices", "record", "notifications"],
             "sizes": ["devices:2x1", "record:2x1"],
             "platter": ["network", "bluetooth", "focus", "gameMode"],
@@ -3020,6 +3062,7 @@
             "showWeather": true,
             "showSystem": false,
             "showMedia": true,
+            "showCustom": true,
             "showQuickActions": false,
             "quickActions": [
                 "files",

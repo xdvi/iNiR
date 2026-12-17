@@ -175,6 +175,12 @@ Singleton {
         root.configChanged();
     }
 
+    // A value shown while a control is being dragged: its consumers follow it, but nothing is written and the
+    // revision stays (every Settings row re-reads on a revision). The drag ends with setNestedValue.
+    function previewNestedValue(nestedKey, value) {
+        _applyNestedKey(nestedKey, value);
+    }
+
     // Batch multiple key-value pairs, emitting configChanged only once.
     // Usage: Config.setNestedValues({ "a.b.c": 1, "x.y": "hello" })
     function setNestedValues(updates) {
@@ -1067,15 +1073,16 @@ Singleton {
                     property bool enableZed: true
                     property bool enableVSCode: true
                     property bool enableChrome: true
-                    property bool enableSpicetify: false
+                    property bool enableFirefox: true
+                    property bool enableSpicetify: true
                     property string spicetifyTheme: "Inir"
-                    property bool enableSteam: false
+                    property bool enableSteam: true
                     property bool enablePearDesktop: true
                     property bool enableLimusic: false
                     property bool enableClaudeCode: false
                     property bool enableOpenCode: false
                     property bool enableNeovim: false
-                    property bool enableCava: false
+                    property bool enableCava: true
                     property real colorStrength: 1.0
                     property JsonObject vscodeEditors: JsonObject {
                         property bool code: true           // Official VSCode
@@ -1214,6 +1221,11 @@ Singleton {
                 property string preferredProfile: "" // "power-saver" | "balanced" | "performance"
             }
 
+            property JsonObject hub: JsonObject {
+                // Extra community hub indexes (URLs or local paths to an index.json); the official hub is always read.
+                property list<string> sources: []
+            }
+
             property JsonObject idle: JsonObject {
                 property int screenOffTimeout: 300 // seconds, 0 = disabled
                 property int lockTimeout: 600 // seconds, 0 = disabled
@@ -1262,7 +1274,7 @@ Singleton {
                 property bool disableVisualizers: true
                 property bool disableNiriAnimations: true
                 property bool disableReloadToasts: true
-                property bool disableDiscoverOverlay: true
+                property bool disableDiscoverOverlay: true // Only where discover-overlay is installed
                 property bool suppressNotifications: true // Hide notification popups during GameMode
                 property bool minimalMode: true // Make panels transparent/minimal during GameMode
                 // Throttle Niri window list updates - 100ms = 10 FPS, sufficient for smooth UI
@@ -1298,7 +1310,7 @@ Singleton {
                 property string browser: "firefox" // Used by launcher-backed browser shortcuts
                 property string volumeMixer: "pavucontrol"
                 property string discord: "discord" // Shell command to launch Discord client
-                property string update: "kitty -e sudo pacman -Syu" // Command to run system updates
+                property string update: "" // Empty uses the package-manager-aware update backend
                 property string manageUser: "kcmshell6 kcm_users" // User account management
             }
 
@@ -2296,7 +2308,7 @@ Singleton {
                 }
                 property string wallpaperPath: ""
                 property string thumbnailPath: ""
-                property string fillMode: "fill" // "fill", "fit", "center", "tile"
+                property string fillMode: "fill" // "fill", "fit", "stretch", "tile", "center" or "span" (one picture across every screen); Wallpapers.fillMode
                 property bool enableAnimation: true // Enable animated wallpapers (video/gif). When disabled, shows thumbnail instead (better performance)
                 property bool pauseAnimationOnBattery: true // Freeze video/gif wallpapers while on battery power (all surfaces, both families)
                 property string videoPause: "covered" // when a live wallpaper stops decoding: "never", "fullscreen" or "covered" (tiled windows span the output)
@@ -2962,6 +2974,8 @@ Singleton {
                     property bool requirePasswordToPower: false
                 }
                 property bool materialShapeChars: true
+                property string loginScreen: "auto" // SDDM look: "auto" (iris under the iRiS family, else classic), "classic" or "iris"
+                property string loginStyle: "lens" // the iRiS login's composition: "cover", "frame" or "lens"
                 property bool enableAnimation: false // Play video/GIF wallpapers on lock screen (default: show first frame)
                 property JsonObject dim: JsonObject {
                     property bool enable: false
@@ -2998,7 +3012,7 @@ Singleton {
 
             property JsonObject hotspot: JsonObject {
                 property string ssid: "iNiR Hotspot"
-                property string password: "inirhotspot"
+                property string password: ""
                 property string band: "bg" // "bg" = 2.4GHz, "a" = 5GHz
             }
 
@@ -3088,6 +3102,11 @@ Singleton {
                 property JsonObject floatingImage: JsonObject {
                     property string imageSource: "https://media.tenor.com/H5U5bJzj3oAAAAAi/kukuru.gif"
                     property real scale: 0.5
+                }
+                property JsonObject gamePerformance: JsonObject {
+                    property bool transparentBackground: false
+                    // -1 inherits overlay.backgroundOpacity.
+                    property real backgroundOpacity: -1
                 }
             }
 
@@ -3868,6 +3887,7 @@ Singleton {
                 property bool enabled: true
                 property int checkIntervalMinutes: 360
                 property string dismissedCommit: ""
+                property real dismissedAt: 0
                 property string lastNotifiedCommit: ""
                 // Days before a still-pending update is raised again. 0 tells it once and
                 // then stays quiet until the next upstream commit.
@@ -3980,16 +4000,54 @@ Singleton {
                     property string morph: "direct" // IrisStyle.morphStyles: direct, liquid, glide, snap, elastic, instant
                     property string accent: "blue" // "blue", "mint", "rose", "lilac" or "wallpaper"
                     property string scheme: "auto" // "auto" (follows the system), "dark", "ink" or "light"
+                    property string language: "iris" // the palette's style: "iris" (iRiS's own), "washi" (paper and pigment) or "material" (Material You)
+                    property string variant: "tonalSpot" // Material You's scheme: "tonalSpot", "vibrant", "expressive", "fidelity" or "monochrome"
+                    property string inkStyle: "washi" // Ink's own style: "washi" (paper and sumi, whatever the style) or "style" (follows language)
+                    property string darkStyle: "style" // Dark's: "style" (the style's own night) or "ink" (washi, a sumi night paper)
                     property bool followTheme: true // with a colour theme chosen, the shell wears its accent, highlight and material
                     property bool materialForApps: true // with the wallpaper colour theme, terminals and apps sit on the shell's material
+                    property bool accentForApps: true // with the wallpaper colour theme, apps take the shell's own accent when it has one
                     property string controlPlate: "none" // rows of round controls: "none", "veil", "glass" or "solid" (IrisControlPlate)
+                    property string texture: "solid" // what the material is drawn as: "solid", "afterglow" or "leak" (IrisField.frag)
+                    // Afterglow: grade "dusk", "cyber", "fog" or "wallpaper"; the rest 0..100 %; wallpaper grades the desktop too.
+                    property JsonObject afterglow: JsonObject {
+                        property string grade: "dusk"
+                        property int atmosphere: 60
+                        property int chrome: 65
+                        property int bloom: 50
+                        property int signal: 35
+                        property bool wallpaper: true
+                    }
+                    // Light leak: grade "prism", "ember", "orchid", "polaroid", "accent" or "wallpaper"; shape "lens", "burn",
+                    // "orbs" or "beam"; x/y move the light (-50..50 % of the output); the rest 0..100 %; wallpaper is how
+                    // strongly the desktop is exposed (0 off), frame the screen edge's band, widgets the desktop widgets;
+                    // grainSize in px (1..4), dust 0..200 %, gate the lens's corners and film edge, develop the Polaroid rise.
+                    property JsonObject leak: JsonObject {
+                        property string grade: "prism"
+                        property string shape: "lens"
+                        property int x: 0
+                        property int y: 0
+                        property int light: 60
+                        property int frame: 100
+                        property int widgets: 100
+                        property int spill: 55
+                        property int prism: 50
+                        property int grain: 55
+                        property real grainSize: 1.6
+                        property int streaks: 15
+                        property int dust: 100
+                        property bool gate: true
+                        property int wallpaper: 50
+                        property string backdrop: "picture"
+                        property bool develop: true
+                    }
                     // Per scheme: tone lifts or dims the material (-30..30), colour is how strong accents read (0..100 %),
                     // widgets is how colourful the desktop widgets read (40..160 %), lume makes bodies frost the wallpaper
-                    // shows through instead of solid.
+                    // shows through instead of solid; warmth (0..100) is how much washi fibre the paper (or Dark's ink night) carries.
                     property JsonObject tune: JsonObject {
-                        property JsonObject dark: JsonObject { property int tone: 0; property int colour: 100; property int widgets: 100; property bool lume: false }
-                        property JsonObject ink: JsonObject { property int tone: 0; property int colour: 100; property int widgets: 120; property bool lume: true }
-                        property JsonObject light: JsonObject { property int tone: 0; property int colour: 85; property int widgets: 110; property bool lume: true }
+                        property JsonObject dark: JsonObject { property int tone: 0; property int warmth: 20; property int colour: 100; property int widgets: 100; property bool lume: false }
+                        property JsonObject ink: JsonObject { property int tone: 0; property int warmth: 50; property int colour: 100; property int widgets: 100; property bool lume: true }
+                        property JsonObject light: JsonObject { property int tone: -8; property int warmth: 38; property int colour: 85; property int widgets: 110; property bool lume: true }
                     }
                     property string highlight: "orange" // "orange", "yellow", "red", "pink", "green", "accent" or "wallpaper"
                     property JsonObject anime: JsonObject {
@@ -4149,6 +4207,7 @@ Singleton {
                     property int height: 42
                     property int margin: 8
                     property bool autoHide: false // Rest the pointer at the Island's edge to bring it back
+                    property bool revealOnEmpty: true // Keep the Island visible on an empty workspace while auto-hide is on
                     property bool reserveSpace: true
                     property list<string> screenList: []
                     property list<string> leftModules: []
@@ -4448,7 +4507,7 @@ Singleton {
                     property list<string> sections: ["connectivity", "media", "shortcuts", "levels", "notifications"]
                     property string preset: "iris"
                     property int columns: 4
-                    property bool labels: false
+                    property bool labels: true
                     property list<string> modules: ["platter", "media", "darkMode", "nightLight", "levels", "idle", "snip", "devices", "record", "notifications"]
                     // Per-module shapes, as "<id>:<columns>x<rows>" ("F" = full width).
                     property list<string> sizes: ["devices:2x1", "record:2x1"]
@@ -4733,6 +4792,7 @@ Singleton {
                     property bool showWeather: true
                     property bool showSystem: true
                     property bool showMedia: true
+                    property bool showCustom: true // cards of custom widgets with a waffle face
                     property bool showQuickActions: true
                     property list<string> quickActions: ["files", "terminal", "settings", "wallpaper", "screenshot", "screenRecord", "session"]
                     property bool weatherHideLocation: false // Privacy: hide city name

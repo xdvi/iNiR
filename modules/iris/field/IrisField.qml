@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import QtQuick.Effects
 import Quickshell
 import qs.services
 import qs.modules.common
@@ -21,8 +20,12 @@ Item {
     property real band: IrisFrame.band
     property real cornerRadius: IrisFrame.cornerRadius
     readonly property int capacity: 20
-    readonly property int shadowSlots: root.capacity
-    readonly property real reach: root.smoothing + 2
+    // The bodies' shadow is drawn by the pass itself, from the joined silhouette (IrisField.frag `shade`).
+    readonly property real shadowFall: Math.round(3 * IrisStyle.density)
+    readonly property real shadowBlur: Math.round(16 * IrisStyle.density)
+    readonly property bool casts: IrisStyle.shadow.a > 0.004
+    readonly property real reach: root.smoothing + 2 + IrisStyle.afterglowReach + IrisStyle.leakReach
+        + (root.casts ? root.shadowFall + 1.5 * root.shadowBlur : 0)
     property bool compositorAllowed: false
     // A field that does not cover its output: its window's position on the output and the output's size.
     property point sceneOrigin: Qt.point(0, 0)
@@ -125,29 +128,6 @@ Item {
             Math.ceil(Math.min(root.height, bottom)) - y)
     }
 
-    // Fixed pool: a model Repeater rebuilds every delegate whenever a body moves.
-    component Shade: RectangularShadow {
-        id: shade
-        required property int index
-        readonly property var shape: root.shapes[shade.index] ?? null
-        visible: shade.shape !== null && !shade.shape.paints
-        x: shade.shape ? shade.shape.x : 0
-        y: shade.shape ? shade.shape.y : 0
-        width: shade.shape ? shade.shape.width : 0
-        height: shade.shape ? shade.shape.height : 0
-        radius: shade.shape ? (shade.shape.radius ?? 0) : 0
-        offset.y: 3 * IrisStyle.density
-        blur: 16 * IrisStyle.density
-        color: IrisStyle.shadow
-    }
-    Repeater {
-        model: root.shadowSlots
-        delegate: Shade {
-            required property int modelData
-            index: modelData
-        }
-    }
-
     ShaderEffect {
         id: pass
         visible: root.bounds.width > 0 && root.bounds.height > 0
@@ -217,8 +197,32 @@ Item {
         readonly property vector4d quiet: root.quietRect
         readonly property color rim: root.rim
         readonly property color sheen: root.sheen
-        readonly property vector4d edgeGlass: Qt.vector4d(IrisStyle.glassEdgeLight, IrisStyle.glassEdgeLine, Math.max(1, Math.round(IrisStyle.glassEdgeWidth * IrisStyle.density)), IrisStyle.edgeLit ? 1 : 0)
+        readonly property vector4d edgeGlass: IrisStyle.afterglow ? Qt.vector4d(0, 0, 1, 0)
+            : Qt.vector4d(IrisStyle.glassEdgeLight, IrisStyle.glassEdgeLine, Math.max(1, Math.round(IrisStyle.glassEdgeWidth * IrisStyle.density)), IrisStyle.edgeLit ? 1 : 0)
         readonly property vector4d edge: Qt.vector4d(root.rimWidth, root.rim.a > 0 ? 1 : 0, 0, 0)
+        readonly property vector4d glowMix: IrisStyle.afterglowMix
+        readonly property vector4d glowShadow: IrisStyle.afterglowShadow
+        readonly property vector4d glowLight: IrisStyle.afterglowLight
+        readonly property vector4d glowBloom: IrisStyle.afterglowBloomInk
+        readonly property vector4d glowShape: IrisStyle.afterglowShape
+        readonly property vector4d leakMix: IrisStyle.leakMix
+        readonly property vector4d leakGrain: IrisStyle.leakFilm
+        readonly property vector4d leakShape: IrisStyle.leakBody
+        readonly property vector4d leakStop0: IrisStyle.leakStop0
+        readonly property vector4d leakStop1: IrisStyle.leakStop1
+        readonly property vector4d leakStop2: IrisStyle.leakStop2
+        readonly property vector4d leakStop3: IrisStyle.leakStop3
+        readonly property vector4d leakStop4: IrisStyle.leakStop4
+        readonly property vector4d leakCore: IrisStyle.leakCore
+        readonly property vector4d leakAt0: IrisStyle.leakAt0
+        readonly property vector4d leakAt1: IrisStyle.leakAt1
+        readonly property vector4d leakAt2: IrisStyle.leakAt2
+        readonly property vector4d leakForm0: IrisStyle.leakForm0
+        readonly property vector4d leakForm1: IrisStyle.leakForm1
+        readonly property vector4d leakForm2: IrisStyle.leakForm2
+        readonly property vector4d leakHue0: IrisStyle.leakHue0
+        readonly property vector4d leakHue1: IrisStyle.leakHue1
+        readonly property vector4d leakHue2: IrisStyle.leakHue2
         readonly property vector4d shape0: pass.shapeAt(0)
         readonly property vector4d shape1: pass.shapeAt(1)
         readonly property vector4d shape2: pass.shapeAt(2)
@@ -281,6 +285,8 @@ Item {
         readonly property vector4d frameLight: Qt.vector4d(root.frameMusicAppearance, root.frameMusicLevel,
             root.frameMusicLight, root.frameMusicLightWidth)
         readonly property color frameInk: root.frameMusicInk
+        readonly property color shade: IrisStyle.shadow
+        readonly property vector4d shadeShape: Qt.vector4d(root.shadowFall, root.shadowBlur, root.casts ? 1 : 0, 0)
         readonly property Item backdrop: pass.backdropReady ? root.backdropSource.texture : noBackdrop
     }
 }

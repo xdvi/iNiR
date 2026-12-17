@@ -12,6 +12,7 @@
 - [Panel families](PANEL_FAMILIES)
 - [iRiS](IRIS)
 - [Configuration](CONFIG_SYSTEM)
+- [Community Hub](HUB)
 - [Wallpaper](WALLPAPER)
 - [Notifications](NOTIFICATIONS)
 - [Calendar](CALENDAR)
@@ -35,6 +36,8 @@
 ### System
 - [Runtime](RUNTIME)
 - [Packages](PACKAGES)
+- [Void Linux](VOID)
+- [Void capability matrix](VOID_CAPABILITIES)
 - [Compositors](COMPOSITORS)
 - [Optimization](OPTIMIZATION)
 - [NixOS](NIXOS)

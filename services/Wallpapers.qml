@@ -118,6 +118,46 @@ Singleton {
         return root.internalPreviewPath
     }
 
+    // How the wallpaper meets the screen (`background.fillMode`), one answer for every family's desktop and for awww:
+    // fill crops, fit shows bars, stretch ignores the aspect, tile repeats, center keeps the picture's own size, span
+    // lays one picture across every screen. Span on a single screen is fill.
+    readonly property var fillModes: ["fill", "fit", "stretch", "tile", "center", "span"]
+    readonly property string fillMode: {
+        const mode = String(Config.options?.background?.fillMode ?? "fill")
+        if (!root.fillModes.includes(mode)) return "fill"
+        return mode === "span" && Quickshell.screens.length < 2 ? "fill" : mode
+    }
+    function imageFillFor(mode: string): int {
+        switch (mode) {
+        case "fit": return Image.PreserveAspectFit
+        case "stretch": return Image.Stretch
+        case "tile": return Image.Tile
+        case "center": return Image.Pad
+        default: return Image.PreserveAspectCrop
+        }
+    }
+    // A video has no tile or natural size: those keep the cover. Values are VideoOutput's (Qt.AspectRatioMode).
+    function videoFillFor(mode: string): int {
+        switch (mode) {
+        case "fit": return Qt.KeepAspectRatio
+        case "stretch": return Qt.IgnoreAspectRatio
+        default: return Qt.KeepAspectRatioByExpanding
+        }
+    }
+    // Span's canvas: the box around every screen, in the same logical coordinates as each screen's x and y.
+    readonly property rect spanArea: {
+        const screens = Quickshell.screens
+        if (screens.length === 0) return Qt.rect(0, 0, 0, 0)
+        let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+        for (const screen of screens) {
+            left = Math.min(left, screen.x)
+            top = Math.min(top, screen.y)
+            right = Math.max(right, screen.x + screen.width)
+            bottom = Math.max(bottom, screen.y + screen.height)
+        }
+        return Qt.rect(left, top, right - left, bottom - top)
+    }
+
     // Wallpaper path resolution for aurora/backdrop
     readonly property bool isWaffleFamily: (Config.options?.panelFamily ?? "ii") === "waffle"
     readonly property bool useBackdropWallpaper: isWaffleFamily
@@ -170,6 +210,53 @@ Singleton {
                 root._backdropShadowSyncQueued = false
                 backdropShadowSyncTimer.restart()
             }
+        }
+    }
+
+    // A wallpaper moved or deleted outside iNiR left every surface reading a missing file: no colours, hundreds of
+    // "Cannot open" warnings. The main path is checked when it changes; a missing one is replaced by the first image
+    // of the wallpapers folder (else a bundled one) and the person is told once.
+    readonly property string _mainWallpaperPathSetting: Config.ready ? (Config.options?.background?.wallpaperPath ?? "") : ""
+    property string _missingWallpaperNotified: ""
+    on_MainWallpaperPathSettingChanged: _missingWallpaperCheckTimer.restart()
+
+    Timer {
+        id: _missingWallpaperCheckTimer
+        interval: 400
+        onTriggered: {
+            const path = FileUtils.trimFileProtocol(root._mainWallpaperPathSetting)
+            if (path.length === 0 || _missingWallpaperProc.running)
+                return
+            _missingWallpaperProc.checkedPath = path
+            // exit 0: present; 1: missing, stdout = replacement (may be empty)
+            _missingWallpaperProc.exec(["sh", "-c",
+                '[ -e "$1" ] && exit 0; shift; for d do '
+                + 'find "$d" -maxdepth 1 -type f \\( -iname "*.png" -o -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.webp" \\) '
+                + '2>/dev/null | sort | head -n 1 | grep . && exit 1; done; exit 1',
+                "sh", path, FileUtils.trimFileProtocol(Directories.wallpapersPath),
+                FileUtils.trimFileProtocol(Directories.assetsPath) + "/wallpapers"])
+        }
+    }
+
+    Process {
+        id: _missingWallpaperProc
+        property string checkedPath: ""
+        stdout: StdioCollector { id: _missingWallpaperOut }
+        onExited: (exitCode) => {
+            const current = FileUtils.trimFileProtocol(root._mainWallpaperPathSetting)
+            if (exitCode !== 1 || checkedPath !== current)
+                return
+            const replacement = (_missingWallpaperOut.text ?? "").trim()
+            console.warn(`[Wallpapers] wallpaper not found: ${checkedPath}` + (replacement ? `, using ${replacement}` : ""))
+            if (root._missingWallpaperNotified !== checkedPath) {
+                root._missingWallpaperNotified = checkedPath
+                Quickshell.execDetached(["notify-send", "-a", "iNiR", "-i", "image-missing",
+                    Translation.tr("Wallpaper not found"),
+                    Translation.tr("%1 was moved or deleted. Pick another one in the wallpaper selector.")
+                        .arg(FileUtils.fileNameForPath(checkedPath))])
+            }
+            if (replacement.length > 0)
+                root.select(replacement)
         }
     }
 
