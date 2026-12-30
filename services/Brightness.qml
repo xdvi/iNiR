@@ -29,6 +29,9 @@ Singleton {
     // last >0 level per screen.name; survives monitor recreation after dpms
     property var lastValidBrightness: ({})
     property bool asleep: false
+    property bool _sleepLoaded: false
+    property bool _sleepHydrated: false
+    property var _lastPersistedSleepState: null
     property var _sleepDisabledOutputs: []
     property var _wakePendingOutputs: []
     property int _wakeRetryAttempt: 0
@@ -107,12 +110,75 @@ Singleton {
             wakeRetryTimer.restart()
     }
 
+    FileView {
+        id: sleepStateFile
+        path: `${Directories.statePath}/sleep-disabled-outputs.json`
+        atomicWrites: true
+        blockWrites: true
+        blockLoading: true
+        printErrors: false
+        watchChanges: false
+        onSaveFailed: error => {
+            root._lastPersistedSleepState = null
+            console.warn(`[Brightness] failed to persist sleep state: ${error}`)
+        }
+    }
+
+    function _hydrateSleepState(): void {
+        if (root._sleepLoaded || !CompositorService.isNiri)
+            return
+        root._sleepLoaded = true
+        const raw = sleepStateFile.text().trim()
+        root._lastPersistedSleepState = raw
+        root._sleepDisabledOutputs = BrightnessPolicy.parseSleepDisabledOutputs(raw)
+        if (root._sleepDisabledOutputs.length === 0) {
+            root._sleepHydrated = true
+            return
+        }
+        root._reconcileSleepDisabledOutputs()
+    }
+
+    function _setSleepDisabledOutputs(names): void {
+        const next = BrightnessPolicy.mergeOutputNames([], names)
+        root._sleepDisabledOutputs = next
+        if (!CompositorService.isNiri)
+            return
+        const serialized = JSON.stringify(next)
+        if (next.length === 0 && root._lastPersistedSleepState === "")
+            return
+        if (root._lastPersistedSleepState === serialized)
+            return
+        root._lastPersistedSleepState = serialized
+        sleepStateFile.setText(serialized)
+    }
+
+    function _reconcileSleepDisabledOutputs(): void {
+        if (root.asleep || root._wakePendingOutputs.length > 0 || !CompositorService.isNiri)
+            return
+        if (!root._sleepLoaded) {
+            root._hydrateSleepState()
+            return
+        }
+        if (root._sleepHydrated && root._sleepDisabledOutputs.length === 0)
+            return
+        const outputs = NiriService.outputs ?? {}
+        if (Object.keys(outputs).length === 0)
+            return
+        const reconciled = BrightnessPolicy.reconcilePersistedOutputs(root._sleepDisabledOutputs, outputs)
+        root._setSleepDisabledOutputs(reconciled.names)
+        if (!root._sleepHydrated) {
+            root._sleepHydrated = true
+            if (reconciled.hasDisabled)
+                root.asleep = true
+        }
+    }
+
     function _finishWakeIfDone(): void {
         if (root.asleep || root._wakePendingOutputs.length > 0)
             return
         wakeRetryTimer.stop()
         root._wakeRetryAttempt = 0
-        root._sleepDisabledOutputs = []
+        root._setSleepDisabledOutputs([])
     }
 
     function _recoverFailedSleep(): void {
@@ -125,12 +191,15 @@ Singleton {
     function sleepBegin(): void {
         if (!CompositorService.isNiri)
             return
+        root._hydrateSleepState()
         wakeRetryTimer.stop()
         root._niriQueue = root._niriQueue.filter(item => item.phase !== "wake")
         root._wakeRetryAttempt = 0
         const connected = root._connectedNames()
-        root._sleepDisabledOutputs = BrightnessPolicy.pinnedForSleep(
-            root._sleepDisabledOutputs, connected, root.asleep)
+        const nextPinned = BrightnessPolicy.resolveSleepPinnedOutputs(
+            root._sleepDisabledOutputs, connected, root.asleep, root._sleepHydrated)
+        root._sleepHydrated = true
+        root._setSleepDisabledOutputs(nextPinned)
         root._wakePendingOutputs = []
         root.asleep = true
         const cmds = BrightnessPolicy.sleepCommandQueue(connected, CompositorService.compositor)
@@ -149,7 +218,9 @@ Singleton {
             root.asleep = false
             return
         }
+        root._hydrateSleepState()
         const pinned = BrightnessPolicy.mergeOutputNames([], root._sleepDisabledOutputs)
+        root._sleepHydrated = true
         root._niriQueue = root._niriQueue.filter(item => item.phase !== "sleep")
         root.asleep = false
         root._wakeRetryAttempt = 0
@@ -160,8 +231,24 @@ Singleton {
     }
 
     Component.onCompleted: {
+        root._hydrateSleepState()
         root._syncMonitors()
         root._detectBacklight()
+    }
+
+    Connections {
+        target: CompositorService
+        function onIsNiriChanged(): void {
+            if (CompositorService.isNiri)
+                root._hydrateSleepState()
+        }
+    }
+
+    Connections {
+        target: NiriService
+        function onOutputsChanged(): void {
+            root._reconcileSleepDisabledOutputs()
+        }
     }
 
     Process {
@@ -186,6 +273,8 @@ Singleton {
                 }
             } else if (completed?.phase === "wake" && completed?.outputName) {
                 root._wakePendingOutputs = BrightnessPolicy.removeOutputName(root._wakePendingOutputs, completed.outputName)
+                root._setSleepDisabledOutputs(
+                    BrightnessPolicy.removeOutputName(root._sleepDisabledOutputs, completed.outputName))
                 root._finishWakeIfDone()
             }
 
@@ -200,8 +289,14 @@ Singleton {
         onTriggered: {
             root._wakeRetryAttempt++
             if (!BrightnessPolicy.shouldRetryWakeOutput(root._wakeRetryAttempt, BrightnessPolicy.wakeOutputRetryLimit())) {
-                if (root._wakePendingOutputs.length > 0)
+                if (root._wakePendingOutputs.length > 0) {
                     console.warn(`[Brightness] wake retry limit reached for: ${root._wakePendingOutputs.join(", ")}`)
+                    const stillPresent = BrightnessPolicy.dropAbsentOutputs(root._wakePendingOutputs, NiriService.outputs)
+                    if (stillPresent.length !== root._wakePendingOutputs.length)
+                        root._wakePendingOutputs = stillPresent
+                    root._setSleepDisabledOutputs(
+                        BrightnessPolicy.dropAbsentOutputs(root._sleepDisabledOutputs, NiriService.outputs))
+                }
                 stop()
                 root._wakeRetryAttempt = 0
                 return

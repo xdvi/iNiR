@@ -102,6 +102,53 @@ function pinnedForSleep(existingPinned, connectedNames, alreadyAsleep) {
     return outputsToPinOff(connectedNames)
 }
 
+function parseSleepDisabledOutputs(rawText) {
+    const text = String(rawText || "").trim()
+    if (!text)
+        return []
+    try {
+        const parsed = JSON.parse(text)
+        if (!Array.isArray(parsed))
+            return []
+        return mergeOutputNames([], parsed.filter(name => typeof name === "string"))
+    } catch (_) {
+        return []
+    }
+}
+
+function resolveSleepPinnedOutputs(existingPinned, connectedNames, alreadyAsleep, hydrated) {
+    const keepExisting = Boolean(alreadyAsleep) || (!hydrated && (existingPinned || []).length > 0)
+    return pinnedForSleep(existingPinned, connectedNames, keepExisting)
+}
+
+function reconcilePersistedOutputs(persistedNames, niriOutputs) {
+    const names = mergeOutputNames([], persistedNames)
+    const outputs = niriOutputs || {}
+    const keep = []
+    let hasDisabled = false
+    for (const name of names) {
+        const info = outputs[name]
+        if (!info) {
+            keep.push(name)
+            continue
+        }
+        const disabled = info.current_mode === null && info.logical === null
+        if (disabled) {
+            keep.push(name)
+            hasDisabled = true
+        }
+    }
+    return { names: keep, hasDisabled }
+}
+
+function dropAbsentOutputs(names, niriOutputs) {
+    const list = mergeOutputNames([], names)
+    const outputs = niriOutputs || {}
+    if (Object.keys(outputs).length === 0)
+        return list
+    return list.filter(name => Object.prototype.hasOwnProperty.call(outputs, name))
+}
+
 function sleepCommandQueue(connectedNames, umbriel) {
     const pin = outputsToPinOff(connectedNames)
     const cmds = []
